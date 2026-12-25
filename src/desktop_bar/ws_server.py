@@ -34,6 +34,10 @@ PID_FILENAME = 'thief_bar.pid'
 # 零依赖轻量 RFC 6455 WebSocket 服务端实现
 # ------------------------------------------------------------------------------------
 class SimpleWebSocketServer:
+    # 桥接协议版本（v4.10.16 起）。旧脚本/旧桌面不带该字段，按 0 处理：
+    # 仍可只读同步，但不具备事务回执与严格幂等能力，桌面端不得对其做自动重试。
+    PROTOCOL_VERSION = 2
+
     def __init__(self, host, port, on_message_callback, token='', allowed_origins=None,
                  on_auth_callback=None, on_client_event=None):
         self.host = host
@@ -378,6 +382,9 @@ class SimpleWebSocketServer:
                         break
 
                     role = hello.get('role') if hello.get('role') in ('browser', 'tool') else 'browser'
+                    # 协议版本：只接受正整数，其余（缺省/字符串/bool/非法）一律视为旧版 0
+                    raw_protocol = hello.get('protocol', hello.get('protocolVersion', 0))
+                    client_protocol = raw_protocol if isinstance(raw_protocol, int) and not isinstance(raw_protocol, bool) and raw_protocol > 0 else 0
                     raw_cid = hello.get('clientId') or hello.get('client_id')
                     client_id = raw_cid.strip()[:128] if isinstance(raw_cid, str) and raw_cid.strip() else None
                     old_to_drop = None
@@ -408,7 +415,8 @@ class SimpleWebSocketServer:
                             else:
                                 # 其它标签页/其它聊天：只读观察者，不得抢走桌面绑定
                                 active = False
-                        info.update(authed=True, role=role, client_id=client_id, active=active)
+                        info.update(authed=True, role=role, client_id=client_id, active=active,
+                                    protocol=client_protocol)
                         authenticated = True
                         # 先登记再发 hello_ok，sender 线程随后启动，保证 hello_ok 是首帧
                         hello_frame = self._encode_text_frame(json.dumps({
@@ -416,6 +424,8 @@ class SimpleWebSocketServer:
                             'clientId': client_id,
                             'role': role,
                             'active': active,
+                            'protocol': SimpleWebSocketServer.PROTOCOL_VERSION,
+                            'clientProtocol': client_protocol,
                         }, ensure_ascii=False))
                     sock.settimeout(None)
                     sock.sendall(hello_frame)
@@ -427,6 +437,7 @@ class SimpleWebSocketServer:
                     self._notify_event({
                         'event': 'client_auth', 'clientId': client_id, 'role': role,
                         'active': active, 'replaced': old_to_drop is not None,
+                        'protocol': client_protocol,
                     })
                     continue
 
@@ -444,6 +455,7 @@ class SimpleWebSocketServer:
                         'role': info.get('role'),
                         'chatId': info.get('chat_id'),
                         'active': forward,
+                        'protocol': info.get('protocol', 0),
                     }
                 if forward:
                     self._dispatch_message(text, public_info)
@@ -482,6 +494,7 @@ class SimpleWebSocketServer:
                 'clientId': info.get('client_id'),
                 'role': info.get('role'),
                 'was_active': was_active,
+                'protocol': info.get('protocol', 0),
             })
 
     @staticmethod
@@ -547,7 +560,8 @@ class SimpleWebSocketServer:
         if old_client_id:
             self.broadcast({'action': 'client_role', 'active': False, 'target': old_client_id})
         self.broadcast({'action': 'client_role', 'active': True, 'target': client_id})
-        self._notify_event({'event': 'active_changed', 'clientId': client_id, 'role': 'browser'})
+        self._notify_event({'event': 'active_changed', 'clientId': client_id, 'role': 'browser',
+                            'protocol': (self.clients.get(target) or {}).get('protocol', 0)})
         return True
 
     def _client_id_of(self, sock):
@@ -558,7 +572,8 @@ class SimpleWebSocketServer:
     def list_clients(self):
         with self.lock:
             return [
-                {'clientId': info.get('client_id'), 'role': info.get('role'), 'active': info.get('active')}
+                {'clientId': info.get('client_id'), 'role': info.get('role'),
+                 'active': info.get('active'), 'protocol': info.get('protocol', 0)}
                 for info in self.clients.values() if info.get('authed')
             ]
 

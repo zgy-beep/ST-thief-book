@@ -266,13 +266,12 @@ import { CONFIG } from '../state.js';
    *
    * 输出：
    *   prefix —— 正常可见区（黑名单块整段删除，未闭合块截断到块起点）；
-   *   tail   —— "暂定尾部"：真实开启的黑名单块被同名转义闭合（&lt;/think&gt;）收掉后，
-   *             这里只保存遮罩后的文本，调用方仅允许通过显式白名单容器抽取正文，
-   *             纯文本一律丢弃（转义闭合常是思考内容里的格式示例，不能据此放出尾文）。
+   *   tail   —— 恒为空串（保留字段兼容旧调用方）。
    * 规则：
    *   1. 转义开启在空栈/转义栈顶处可开块（双转义块仍可整段剥离）；真实块内的转义开启是引用，忽略。
-   *   2. 转义闭合：收转义块 → 正常闭合；收同名的真实块 → 结束可靠可见区，后续进暂定尾部；
-   *      其它名字的转义闭合是引用，忽略。
+   *   2. 转义闭合：只能关闭转义块；真实块内的转义闭合一律视为引用示例，忽略
+   *      （&lt;/think&gt; 不能提前结束真实的 &lt;think&gt;，否则未闭合思考里的
+   *      &lt;content&gt; 示例会被当成正文放出来）。
    *   3. 真实闭合：从栈顶向下找最靠近的兼容开启块，连同其内层一起关闭；找不到时按旧行为关栈顶
    *      （容忍卡片写歪的 </think> 收 <report_nya~>）；重复同名开启只闭到内层时按最后一次闭合收块。
    *   4. 到文末仍未闭合的块一律截断，不再依据中途任何闭合释放隐藏内容。
@@ -284,24 +283,14 @@ import { CONFIG } from '../state.js';
     const stack = [];
     let out = '';
     let last = 0;
-    let tailMode = false;
-    let tailLast = 0;
-    const tailParts = [];
 
     const advance = end => {
-      const from = tailMode ? tailLast : last;
-      if (end <= from) return;
-      if (tailMode) {
-        tailParts.push(text.slice(from, end));
-        tailLast = end;
-      } else {
-        out += text.slice(from, end);
-        last = end;
-      }
+      if (end <= last) return;
+      out += text.slice(last, end);
+      last = end;
     };
     const skipTo = stop => {
-      if (tailMode) tailLast = Math.max(tailLast, stop);
-      else last = Math.max(last, stop);
+      last = Math.max(last, stop);
     };
 
     for (const ev of events) {
@@ -331,17 +320,7 @@ import { CONFIG } from '../state.js';
           }
           continue;
         }
-        if (closeMatchesOpen(top.name, ev.name)) {
-          // 同名转义闭合：可靠可见区到此为止，后续只能经白名单容器抽取
-          stack.pop();
-          if (!stack.length) {
-            advance(top.start);
-            skipTo(ev.stop);
-            tailMode = true;
-            tailLast = ev.stop;
-          }
-        }
-        // 其它名字的转义闭合 = 引用，忽略
+        // 真实块内的转义闭合 = 思考内容里引用的格式示例，不能结束真实块
         continue;
       }
 
@@ -374,7 +353,7 @@ import { CONFIG } from '../state.js';
     } else {
       advance(text.length);
     }
-    return { prefix: out, tail: tailParts.join(''), text: out, end: out.length, hiddenFrom };
+    return { prefix: out, tail: '', text: out, end: out.length, hiddenFrom };
   }
 
   function extractWhitelistFromText(text, rx) {
@@ -407,10 +386,6 @@ import { CONFIG } from '../state.js';
     // 再按开/闭标签逐层配对剥离成对块，避免块里嵌套的白名单容器被提取出来
     const scanned = stripBlacklistedBlocks(text, rx.blockOpen, rx.blockClose, phantom);
     let visible = scanned.prefix;
-    if (scanned.tail) {
-      // 暂定尾部只允许显式白名单容器通过；白名单关闭时整段丢弃
-      if (CONFIG.enableWhitelist && rx.wlXml) visible += extractWhitelistFromText(scanned.tail, rx);
-    }
     if (scanned.hiddenFrom != null && CONFIG.enableWhitelist && rx.wlXml && visible) {
       // 只考虑在可见前缀内就已经打开的白名单容器（容器起点必须在 end 之前）
       const endPos = visible.length;

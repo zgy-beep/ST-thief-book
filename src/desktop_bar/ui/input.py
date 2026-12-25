@@ -248,10 +248,16 @@ class InputMixin:
             return
         if not text:
             return "break"
+        # 生产环境 __init__ 会显式置 0/2；测试桩未提供该属性时按新协议处理
+        proto = getattr(self, '_bound_client_protocol', 2)
         pending = getattr(self, '_pending_reply', None)
         if isinstance(pending, dict) and pending.get('text') == text:
             status = pending.get('status')
             if status in ('sent', 'unknown'):
+                if proto < 2:
+                    # 旧版页面不支持幂等事务：不能自动重发，否则可能重复写入
+                    self.flash_hint("旧版酒馆脚本不支持确认回执，草稿已保留；请升级脚本后重试")
+                    return "break"
                 # 重复点按/回车：复用同一个 requestId 与目标，由网页端幂等去重
                 self._resend_pending_reply()
                 return "break"
@@ -261,6 +267,23 @@ class InputMixin:
         target = getattr(self, '_bound_client_id', None)
         if not target:
             self.flash_hint("酒馆标签页尚未就绪，草稿已保留")
+            return "break"
+        if proto < 2:
+            # 旧版页面没有事务与幂等去重：退回一次性发送，绝不自动重试
+            payload = {'action': 'reply', 'text': text}
+            if self.server.broadcast(payload):
+                try:
+                    self.entry_reply.delete(0, tk.END)
+                except Exception:
+                    pass
+                self._boss_reply_user = False
+                self._pending_reply = None
+                remove = getattr(self, '_remove_pending_reply_file', None)
+                if callable(remove):
+                    remove()
+                self.flash_hint("已发送（旧版脚本无回执，请留意酒馆是否收到）")
+            else:
+                self.flash_hint("酒馆桥接未连接，草稿已保留")
             return "break"
         chat_id = getattr(self, '_bound_chat_id', None)
         request_id = 'r-' + secrets.token_hex(8)
@@ -290,6 +313,9 @@ class InputMixin:
     def _resend_pending_reply(self):
         pending = getattr(self, '_pending_reply', None)
         if not isinstance(pending, dict):
+            return
+        if getattr(self, '_bound_client_protocol', 2) < 2:
+            self.flash_hint("旧版酒馆脚本不支持确认回执，无法安全重试，请升级脚本")
             return
         try:
             current = self.entry_reply.get().strip()

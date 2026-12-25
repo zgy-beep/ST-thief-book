@@ -515,19 +515,22 @@ test('思考内容里引用的转义标签不会把后面的正文一起吃掉',
   assert.strictEqual(T.filterThinkingAndTags(raw, 0), '正文壬。');
 });
 
-// 现场（#755–#767）：开启标签是真的，闭合标签却是转义写法，块永远闭不上 → 正文被整段截断。
-test('真实开启 + 转义闭合也能正常收块', () => {
+// 安全边界：真实开启的黑名单块里，转义闭合只是模型思考时引用的格式示例，
+// 不能据此提前收块，否则未闭合思考里的 <content> 示例会被当成正文泄漏。
+test('真实开启 + 转义闭合不得提前收块，未闭合块内的白名单示例不泄漏', () => {
   T.CONFIG.tagBlacklist = ['think', 'prex'];
   T.CONFIG.tagWhitelist = ['content'];
   T.CONFIG.enableWhitelist = true;
-  assert.strictEqual(P('<think>推理&lt;/think&gt;<content>正文子。</content>'), '正文子。');
-  assert.strictEqual(P('<prex>面板&lt;/prex&gt;<content>正文丑。</content>'), '正文丑。');
+  assert.strictEqual(P('<think>推理&lt;/think&gt;<content>正文子。</content>'), '');
+  assert.strictEqual(P('<prex>面板&lt;/prex&gt;<content>正文丑。</content>'), '');
   T.CONFIG.tagBlacklist = ['think'];
   assert.strictEqual(
     P('<think>推理提到 &lt;options&gt; 和 &lt;summary&gt; 喵&lt;/think&gt;<content>正文寅。</content>'),
-    '正文寅。',
-    '引用开启不能开块，转义闭合仍要能收块'
+    '',
+    '引用开启不能开块，引用闭合也不能提前收块'
   );
+  // 真实的闭合标签仍然正常收块，后续白名单正文可读
+  assert.strictEqual(P('<think>推理&lt;/think&gt;<content>正文子。</content></think><content>正文巳。</content>'), '正文巳。');
 });
 
 // 现场（#767）：卡片把收尾标记写成 <!--' + C('think') + '-->，

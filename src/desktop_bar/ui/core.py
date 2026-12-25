@@ -82,6 +82,7 @@ class ConfigMixin:
         self._synced_once = False
         self._bound_client_id = None
         self._bound_chat_id = None
+        self._bound_client_protocol = 0
         self._pending_reply = None
         self._pending_reply_job = None
         self._boss_seq = 0
@@ -147,6 +148,7 @@ class ConfigMixin:
         self._resize_start_win_x = 0
 
         self._setup_ui()
+        self._restore_pending_reply()
         x, y = self._initial_window_position()
         self._update_geometry_and_wrap(override_x=x, override_y=y)
         self._bind_events()
@@ -170,14 +172,40 @@ class ConfigMixin:
         return home.rstrip("\\/") + "/.st_thief_bar_config.json"
 
     def _resolve_config_path_for_load(self):
-        """主配置不存在但 HOME 备用配置存在（上次保存失败/主目录只读）时沿用备用。"""
+        """在主配置与 HOME 备用配置之间选择有效且最新的一份。
+
+        来源统一：选定哪个文件，后续的密钥/草稿/位置/PID 都从它的目录派生。
+        主目录只读时保存会落到备用；之后主目录恢复（旧主配置仍在）也不能把
+        较新的备用配置盖掉，因此按 savedAt（缺省看 mtime）取较新者。
+        """
         path = self.config_file
         fallback = ConfigMixin._fallback_config_path()
         try:
             same = os.path.abspath(path) == os.path.abspath(fallback)
         except Exception:
             same = False
-        if not same and not os.path.exists(path) and os.path.isfile(fallback):
+        if same:
+            return
+
+        def freshness(fp):
+            if not os.path.isfile(fp):
+                return None
+            try:
+                with open(fp, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    return None
+                stamp = data.get('savedAt')
+                stamp = float(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) else 0.0
+                return (stamp, os.stat(fp).st_mtime_ns)
+            except Exception:
+                return None
+
+        primary_f = freshness(path)
+        fallback_f = freshness(fallback)
+        if fallback_f is None:
+            return
+        if primary_f is None or fallback_f > primary_f:
             self.config_file = fallback
 
     def _load_config(self):
@@ -255,6 +283,7 @@ class ConfigMixin:
 
     def _save_config(self):
         data = {
+            'savedAt': time.time(),
             'barWidth': self.width,
             'alpha': self.alpha,
             'theme': self.theme_name,
@@ -403,6 +432,8 @@ class ConfigMixin:
             event = info.get('event')
             cid = info.get('clientId')
             if event in ('client_auth', 'active_changed') and info.get('active'):
+                proto = info.get('protocol', 0)
+                self._bound_client_protocol = proto if isinstance(proto, int) and not isinstance(proto, bool) and proto > 0 else 0
                 if cid != self._bound_client_id:
                     self._bound_client_id = cid
                     self._bound_chat_id = None
@@ -417,6 +448,7 @@ class ConfigMixin:
             elif event == 'client_disconnect' and info.get('was_active') and cid == self._bound_client_id:
                 self._bound_client_id = None
                 self._bound_chat_id = None
+                self._bound_client_protocol = 0
                 # 待确认草稿保留；未写入前不自动重发，重连后可继续核对
         except Exception as e:
             print(f"[Client Event Error]: {e}", flush=True)
@@ -483,6 +515,47 @@ class ConfigMixin:
                 self.config[k] = self._clean_tag_list(v)
 
     # ---------------- 回复事务（草稿持久化 / 回执确认） ----------------
+    def _restore_pending_reply(self):
+        """启动时把上次已落盘的未确认事务读回来：草稿回到输入框，状态降级为 unknown。
+
+        重启后原回执已经失联，因此不自动重发，而是保留原 requestId/target 等待用户显式重试；
+        同文重发会复用同一个 requestId 与目标，不会产生新请求导致酒馆重复写入。
+        """
+        pending = None
+        try:
+            fp = self._pending_reply_file()
+            if os.path.isfile(fp):
+                with open(fp, 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                if (isinstance(loaded, dict) and isinstance(loaded.get('requestId'), str) and loaded['requestId']
+                        and isinstance(loaded.get('text'), str) and loaded['text'].strip()
+                        and loaded.get('status') in ('sent', 'accepted', 'unknown')):
+                    pending = {
+                        'requestId': loaded['requestId'],
+                        'text': loaded['text'],
+                        'target': loaded.get('target') if isinstance(loaded.get('target'), str) else None,
+                        'chatId': loaded.get('chatId') if isinstance(loaded.get('chatId'), str) else None,
+                        'status': 'unknown',
+                        'createdAt': loaded.get('createdAt'),
+                    }
+        except Exception:
+            pending = None
+        if pending is None:
+            return
+        try:
+            entry = getattr(self, 'entry_reply', None)
+            if entry is not None and not entry.get().strip():
+                entry.insert(0, pending['text'])
+        except Exception:
+            pass
+        self._pending_reply = pending
+        self._persist_pending_reply(pending)
+        self._arm_pending_reply_timeout(pending['requestId'])
+        try:
+            self.flash_hint("已恢复上次未确认的草稿，重试会复用同一次请求")
+        except Exception:
+            pass
+
     def _pending_reply_file(self):
         return os.path.join(os.path.dirname(self.config_file), 'thief_bar_pending_reply.json')
 

@@ -4,7 +4,7 @@
  * 由 src/web 模块化源码构建，请勿直接修改 dist/ 产物。
  */
 
-import { CONFIG, CONFIG_ENUMS, STATE } from './state.js';
+import { CONFIG, CONFIG_ENUMS, STATE, BRIDGE_PROTOCOL_VERSION } from './state.js';
 import { saveCurrentConfig, isBarWidth } from './config.js';
 import { flashStatusHint } from './host.js';
 import { sanitizeTagList } from './engine/filter.js';
@@ -37,6 +37,7 @@ function setBridgeHandlers(next) {
     STATE.wsConnecting = false;
     STATE.wsAuthenticated = false;
     STATE.wsBridgeActive = true;
+    STATE.wsBridgeProtocol = 0;
   }
 
   function toggleDesktopSync(forcedState) {
@@ -84,7 +85,8 @@ function setBridgeHandlers(next) {
         try {
           ws.send(JSON.stringify({
             action: 'hello', token: CONFIG.bridgeToken, role: 'browser',
-            clientId: ensureClientId(), chatId: STATE.chatId || undefined
+            clientId: ensureClientId(), chatId: STATE.chatId || undefined,
+            protocol: BRIDGE_PROTOCOL_VERSION
           }));
         } catch (e) {}
       };
@@ -95,10 +97,18 @@ function setBridgeHandlers(next) {
           if (data.action === 'hello_ok') {
             if (typeof data.clientId === 'string' && data.clientId) STATE.clientId = data.clientId;
             STATE.wsAuthenticated = true;
+            // 只有桌面端声明同一协议版本才启用事务/控制；旧桌面仅保留阅读同步
+            STATE.wsBridgeProtocol = data.protocol === BRIDGE_PROTOCOL_VERSION ? BRIDGE_PROTOCOL_VERSION : 0;
             STATE.wsBridgeActive = data.active !== false;
             if (!STATE.wsBridgeActive) {
               console.log('[ST-Thief-Book] 桌面端已有活动标签页，本页作为观察者连接');
               flashStatusHint('👀 已有其他页面连接桌面端，本页仅观察，不干扰当前阅读');
+              return;
+            }
+            if (STATE.wsBridgeProtocol !== BRIDGE_PROTOCOL_VERSION) {
+              console.log('[ST-Thief-Book] 桌面端协议较旧，仅同步阅读');
+              flashStatusHint('ℹ️ 桌面端版本较旧：仅同步阅读，发送回复请升级桌面端');
+              syncToDesktop();
               return;
             }
             console.log('[ST-Thief-Book] 桌面端桥接认证成功');
@@ -114,7 +124,7 @@ function setBridgeHandlers(next) {
           if (!STATE.wsAuthenticated) return;
           if (data.action === 'client_role') {
             if (data.target && STATE.clientId && data.target !== STATE.clientId) return;
-            STATE.wsBridgeActive = data.active === true;
+            STATE.wsBridgeActive = data.active === true && STATE.wsBridgeProtocol === BRIDGE_PROTOCOL_VERSION;
             if (STATE.wsBridgeActive) {
               flashStatusHint('🟢 已切换到本页作为活动标签页');
               syncToDesktop();
@@ -182,6 +192,7 @@ function setBridgeHandlers(next) {
         STATE.wsConnecting = false;
         STATE.wsAuthenticated = false;
         STATE.wsBridgeActive = true;
+        STATE.wsBridgeProtocol = 0;
 
         // 只有当用户依然开启了桌面同步时，才温和安排重连，若未开启则完全静默
         if (CONFIG.enableDesktopSync) {
@@ -205,6 +216,7 @@ function setBridgeHandlers(next) {
       STATE.wsClient = null;
       STATE.wsConnecting = false;
       STATE.wsAuthenticated = false;
+      STATE.wsBridgeProtocol = 0;
     }
   }
 

@@ -87,6 +87,7 @@
     wsConnecting: false,
     wsAuthenticated: false,
     wsBridgeActive: true,
+    wsBridgeProtocol: 0,
     clientId: '',
     replyTransactions: {},
     streamRenderTimer: null
@@ -100,11 +101,15 @@
     layoutMode: ['single', 'double']
   };
 
+  // 桥接协议版本：2 起 hello/hello_ok 协商事务回执与按标签页定向；旧桌面缺省按 0。
+  const BRIDGE_PROTOCOL_VERSION = 2;
+
 
 export {
   DEFAULT_TAG_BLACKLIST,
   DEFAULT_TAG_WHITELIST,
   CONFIG,
   STATE,
-  CONFIG_ENUMS
+  CONFIG_ENUMS,
+  BRIDGE_PROTOCOL_VERSION
 };

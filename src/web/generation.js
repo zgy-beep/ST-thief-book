@@ -4,7 +4,7 @@
  * 由 src/web 模块化源码构建，请勿直接修改 dist/ 产物。
  */
 
-import { STATE } from './state.js';
+import { STATE, BRIDGE_PROTOCOL_VERSION } from './state.js';
 import { getActiveChatId, refreshFollowingMessage } from './tavern.js';
 import { syncToDesktop } from './bridge.js';
 
@@ -100,13 +100,79 @@ import { syncToDesktop } from './bridge.js';
     } catch (e) {}
   }
 
+  // 事务日志持久化到 localStorage：页面刷新后仍能识别已提交的 requestId，
+  // 或核对"已受理但回执中断"的 in_flight 记录，避免重复写入用户消息。
+  const REPLY_TX_STORAGE_KEY = 'ST_THIEF_REPLY_TX_V1';
+
+  function hydrateReplyTransactions() {
+    const txs = STATE.replyTransactions || (STATE.replyTransactions = {});
+    try {
+      if (typeof localStorage === 'undefined') return txs;
+      const raw = localStorage.getItem(REPLY_TX_STORAGE_KEY);
+      if (!raw) return txs;
+      const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== 'object') return txs;
+      Object.keys(saved).forEach(k => {
+        const rec = saved[k];
+        if (txs[k] || !rec || typeof rec !== 'object') return;
+        if (rec.status !== 'in_flight' && rec.status !== 'committed') return;
+        txs[k] = {
+          status: rec.status,
+          chatId: typeof rec.chatId === 'string' ? rec.chatId : '',
+          text: typeof rec.text === 'string' ? rec.text : '',
+          baseline: Number.isInteger(rec.baseline) ? rec.baseline : -1,
+          updatedAt: Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0
+        };
+      });
+    } catch (e) {}
+    return txs;
+  }
+
+  function saveReplyTransactions() {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const txs = STATE.replyTransactions || {};
+      const records = {};
+      Object.keys(txs).forEach(k => {
+        const rec = txs[k];
+        if (rec && typeof rec === 'object' && (rec.status === 'in_flight' || rec.status === 'committed')) records[k] = rec;
+      });
+      const keys = Object.keys(records);
+      if (keys.length > 100) {
+        keys.sort((a, b) => (records[a].updatedAt || 0) - (records[b].updatedAt || 0));
+        keys.slice(0, keys.length - 100).forEach(k => { delete records[k]; delete txs[k]; });
+      }
+      localStorage.setItem(REPLY_TX_STORAGE_KEY, JSON.stringify(records));
+    } catch (e) {}
+  }
+
+  function messagePlainTexts(msg) {
+    if (!msg) return [];
+    const raw = [msg.message, msg.mes].concat(Array.isArray(msg.swipes) ? msg.swipes : []);
+    return raw.filter(t => typeof t === 'string').map(t => t.trim());
+  }
+
+  function findCommittedUserMessage(record) {
+    try {
+      if (typeof getLastMessageId !== 'function' || typeof getChatMessages !== 'function') return false;
+      const last = getLastMessageId();
+      const start = Math.max(0, Number.isInteger(record.baseline) ? record.baseline + 1 : 0);
+      for (let i = start; i <= last; i++) {
+        const msg = getChatMessages(i)?.[0];
+        if (!msg) continue;
+        const isUser = Boolean(msg.is_user) || msg.role === 'user';
+        if (!isUser) continue;
+        if (messagePlainTexts(msg).includes(record.text)) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   async function handleReplyRequest(data) {
     const requestId = data && typeof data.requestId === 'string' ? data.requestId : '';
-    if (data?.target && STATE.clientId && data.target !== STATE.clientId) {
-      sendReplyReceipt(data, 'rejected', 'target_mismatch');
-      return;
-    }
-    if (STATE.wsBridgeActive === false) {
+    // 只有协商到同一协议版本的桌面端才走回复事务；旧桌面/旧脚本一律不在这里写入
+    if (STATE.wsBridgeProtocol !== BRIDGE_PROTOCOL_VERSION) return;
+    if (STATE.wsBridgeActive !== true || !STATE.clientId || !data?.target || data.target !== STATE.clientId) {
       sendReplyReceipt(data, 'rejected', 'target_mismatch');
       return;
     }
@@ -115,15 +181,38 @@ import { syncToDesktop } from './bridge.js';
       sendReplyReceipt(data, 'rejected', 'empty');
       return;
     }
-    const txs = STATE.replyTransactions || (STATE.replyTransactions = {});
+    const txs = hydrateReplyTransactions();
     if (requestId) {
       const prev = txs[requestId];
-      if (prev === 'committed') {
+      const prevStatus = prev && typeof prev === 'object' ? prev.status : prev;
+      if (prevStatus === 'committed') {
         // 回执丢过一次也没关系：只重发 committed，绝不重复创建用户消息
         sendReplyReceipt(data, 'committed');
         return;
       }
-      if (prev === 'in_flight') return;
+      if (prevStatus === 'in_flight') {
+        if (prev && typeof prev === 'object' && prev.text && prev.text !== text) {
+          sendReplyReceipt(data, 'rejected', 'target_mismatch');
+          return;
+        }
+        if (prev && typeof prev === 'object' && prev.chatId && data?.chatId && prev.chatId !== data.chatId) {
+          sendReplyReceipt(data, 'rejected', 'chat_changed');
+          return;
+        }
+        if (prev && typeof prev === 'object' && findCommittedUserMessage(prev)) {
+          // 上次已真正写入（回执中断/页面刷新）：补记 committed 并补发回执，不重复写入
+          prev.status = 'committed';
+          prev.updatedAt = Date.now();
+          saveReplyTransactions();
+          sendReplyReceipt(data, 'committed');
+          return;
+        }
+        // 上次只做到 accepted、聊天记录里找不到该消息；继续复核前先确认当前不忙
+        if (STATE.isGenerating) {
+          sendReplyReceipt(data, 'rejected', 'busy');
+          return;
+        }
+      }
     }
     if (typeof data?.chatId === 'string' && data.chatId && getActiveChatId() !== data.chatId) {
       sendReplyReceipt(data, 'rejected', 'chat_changed');
@@ -137,8 +226,13 @@ import { syncToDesktop } from './bridge.js';
       sendReplyReceipt(data, 'rejected', 'write_failed');
       return;
     }
+    const baseline = typeof getLastMessageId === 'function' ? getLastMessageId() : -1;
     if (requestId) {
-      txs[requestId] = 'in_flight';
+      txs[requestId] = {
+        status: 'in_flight', chatId: typeof data.chatId === 'string' ? data.chatId : getActiveChatId(),
+        text, baseline: Number.isInteger(baseline) ? baseline : -1, updatedAt: Date.now()
+      };
+      saveReplyTransactions();
       sendReplyReceipt(data, 'accepted');
     }
     try {
@@ -147,14 +241,17 @@ import { syncToDesktop } from './bridge.js';
       console.warn('[ST-Thief-Book] 写入用户消息失败:', e);
       if (requestId) {
         delete txs[requestId];
+        saveReplyTransactions();
         sendReplyReceipt(data, 'rejected', 'write_failed');
       }
       return;
     }
     if (requestId) {
-      txs[requestId] = 'committed';
-      const keys = Object.keys(txs);
-      if (keys.length > 50) keys.slice(0, keys.length - 50).forEach(k => { if (txs[k] === 'committed') delete txs[k]; });
+      txs[requestId] = {
+        status: 'committed', chatId: typeof data.chatId === 'string' ? data.chatId : getActiveChatId(),
+        text, baseline: Number.isInteger(baseline) ? baseline : -1, updatedAt: Date.now()
+      };
+      saveReplyTransactions();
       sendReplyReceipt(data, 'committed');
     }
     STATE.followLatest = true;
