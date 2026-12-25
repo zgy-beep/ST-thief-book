@@ -8,7 +8,7 @@ import { CONFIG, STATE } from './state.js';
 import { saveCurrentConfig } from './config.js';
 import { flashStatusHint } from './host.js';
 import { refreshLatestMessage, changeMessageFloor } from './tavern.js';
-import { syncToDesktop } from './bridge.js';
+import { syncToDesktop, sendBridgeMessage } from './bridge.js';
 
   function toggleCharNameMode() {
     if (CONFIG.charNameMode === 'compact') {
@@ -86,9 +86,24 @@ import { syncToDesktop } from './bridge.js';
     }
   }
 
-  function toggleBossKey(forcedState) {
-    STATE.isBossKey = typeof forcedState === 'boolean' ? forcedState : !STATE.isBossKey;
+  // 桌面端是伪装状态的权威：收到广播/确认时只更新本地显示，不再反推 toggle。
+  function applyBossState(state) {
+    const next = typeof state === 'boolean' ? state : !!state;
+    if (STATE.isBossKey === next) return;
+    STATE.isBossKey = next;
     syncToDesktop();
+  }
+
+  function toggleBossKey(forcedState) {
+    const desired = typeof forcedState === 'boolean' ? forcedState : !STATE.isBossKey;
+    if (CONFIG.enableDesktopSync && STATE.wsAuthenticated && STATE.wsBridgeActive !== false) {
+      const requestId = 'boss-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+      if (sendBridgeMessage({ action: 'set_boss', state: desired, requestId })) {
+        applyBossState(desired);
+        return;
+      }
+    }
+    applyBossState(desired);
   }
 
   function toggleLayoutMode() {
@@ -114,6 +129,7 @@ export {
   nextSentence,
   prevSentence,
   toggleBossKey,
+  applyBossState,
   toggleLayoutMode,
   toggleFilterMode
 };

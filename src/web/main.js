@@ -12,9 +12,9 @@ import { getSafeTopDoc } from './host.js';
 import { refreshLatestMessage, refreshFollowingMessage, jumpToMessageFloor,
          restoreDesktopPosition, changeMessageFloor, followLatestMessage, inspectFloor } from './tavern.js';
 import { nextSentence, prevSentence, toggleBossKey, toggleCharNameMode, toggleWrapMode,
-         toggleMinimalMode, toggleLayoutMode, toggleShowUserMessages, togglePrivacyMode } from './actions.js';
+         toggleMinimalMode, toggleLayoutMode, toggleShowUserMessages, togglePrivacyMode, applyBossState } from './actions.js';
 import { beginGeneration, finishGeneration, generationStreamFailed, swipeMessage, retryGeneration,
-         stopGeneration, submitReply, runGeneration } from './generation.js';
+         stopGeneration, submitReply, runGeneration, handleReplyRequest } from './generation.js';
 import { initDesktopBridge, stopDesktopBridge, toggleDesktopSync, syncToDesktop,
          setBridgeHandlers } from './bridge.js';
 import { openSettingsModal } from './ui/settings.js';
@@ -131,7 +131,9 @@ import { setupHostGlobalShortcuts, ensureWandMenu, wandObserver, wandRetryTimer 
       swipe: swipeMessage,
       retry: retryGeneration,
       stop: stopGeneration,
-      reply: submitReply,
+      reply: (text, data) => handleReplyRequest(data && typeof data === 'object' ? data : { text }),
+      bossState: applyBossState,
+      refreshLatest: () => refreshLatestMessage(true),
       openSettings: openSettingsModal,
       jumpFloor: jumpToMessageFloor,
       resume: restoreDesktopPosition,

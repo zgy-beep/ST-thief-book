@@ -3,9 +3,24 @@
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
+import { readdirSync } from 'node:fs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const node = process.execPath;
+
+// 逐模块校验 Web 源码（ESM 语法/重复导出），避免打包器剥离 import/export 后掩盖源级错误。
+function listSourceModules(dir, prefix = 'src/web') {
+  const out = [];
+  for (const entry of readdirSync(resolve(ROOT, dir), { withFileTypes: true })) {
+    const rel = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) out.push(...listSourceModules(rel, prefix));
+    else if (entry.name.endsWith('.js')) out.push(rel);
+  }
+  return out;
+}
+const esmSourceCheck = listSourceModules('src/web')
+  .map(file => `"${node}" --check "${file}"`)
+  .join(' && ');
 
 // 托盘助手/桌面端依赖 tkinter；优先挑一个带 tkinter 的解释器（py -3 通常指向系统 Python）。
 function detectPython() {
@@ -21,11 +36,14 @@ const python = detectPython();
 const pyEnv = { PYTHONIOENCODING: 'utf-8', ST_THIEF_OFFLINE: '1' };
 const steps = [
   ['构建 Web 单文件', `"${node}" scripts/build.mjs`, {}],
+  ['Web 源码 ESM 语法检查', esmSourceCheck, {}],
   ['JS 语法检查', `"${node}" --check dist/st-thief-book.js`, {}],
   ['Python 语法检查', `${python} -m compileall -q src/desktop_bar`, pyEnv],
   ['过滤引擎单测', `"${node}" tests/test_filter_engine.mjs`, {}],
   ['楼层可读性单测', `"${node}" tests/test_floor_resync.mjs`, {}],
+  ['桌面桥接协议回归', `"${node}" tests/test_bridge_protocol.mjs`, { ST_THIEF_PYTHON: python }],
   ['桌面配置/密钥单测', `${python} tests/test_desktop_config.py`, pyEnv],
+  ['评审缺陷回归（伪装/回执/目录回退）', `${python} tests/test_review_regressions.py`, pyEnv],
   ['分屏阅读单测', `${python} tests/test_paged_reading.py`, pyEnv],
   ['live 功能模块单测', `${python} tests/test_live_features.py`, pyEnv],
   ['WS 认证实测', `${python} tests/test_ws_auth.py`, pyEnv],

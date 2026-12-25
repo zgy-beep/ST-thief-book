@@ -37,9 +37,10 @@ shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 TITLE_HINT = "VS Code Status Bar"
 CLASS_HINT = "TkTopLevel"
 WS_PORT = 18899          # 与 ws_server.py 的 WS_PORT 保持一致
-from .paths import DATA_DIR, PROJECT_ROOT
+from .paths import DATA_DIR, PROJECT_ROOT, resolve_data_dir
 
-APP_DIR = str(DATA_DIR)        # 运行时数据目录（配置 / 密钥 / pid / 日志）
+# 与桌面端使用同一套可写性判定：主目录不可写时回退到用户家目录，避免子进程读不到密钥/PID。
+APP_DIR = str(resolve_data_dir(DATA_DIR))   # 运行时数据目录（配置 / 密钥 / pid / 日志）
 BASE_DIR = str(PROJECT_ROOT)   # 启动器与源码所在的项目根
 
 # ---------------- 热键定义（想改成别的键就改这三行） ----------------
@@ -597,7 +598,9 @@ def send_boss(verbose=True):
         if b" 101 " not in buf.split(b"\r\n", 1)[0]:
             raise ConnectionError("握手被拒绝")
 
-        sock.sendall(_ws_frame(json.dumps({"action": "hello", "token": token})))
+        sock.sendall(_ws_frame(json.dumps({
+            "action": "hello", "token": token, "role": "tool", "clientId": "hotkey-tool",
+        })))
         frame = _read_ws_frame(sock, deadline)
         if not frame or b"hello_ok" not in frame[1]:
             raise ConnectionError("hello 认证失败（密钥不匹配？）")

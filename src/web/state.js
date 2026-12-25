@@ -30,6 +30,8 @@
     showUserMessages: false,
     // 是否启用白名单提取模式：若开启且消息中存在白名单标签，则提取白名单内容并在其中剔除黑名单；若未找到则自动安全降级读取全文
     enableWhitelist: true,
+    // 严格白名单模式：白名单容器命中时只显示容器正文（哪怕很短或为空），只有完全未命中才回退到遮罩后的可见正文
+    strictWhitelist: true,
     // 白名单容器列表 (若文本中有这些标签，只提取其中的正文)
     tagWhitelist: [...DEFAULT_TAG_WHITELIST],
     // 自定义标签黑名单 (这些标签及其内部思考内容将被彻底删除)
@@ -84,6 +86,9 @@
     wsReconnectTimer: null,
     wsConnecting: false,
     wsAuthenticated: false,
+    wsBridgeActive: true,
+    clientId: '',
+    replyTransactions: {},
     streamRenderTimer: null
   };
 

@@ -1,5 +1,13 @@
 # -*- coding: utf-8 -*-
-"""零依赖 RFC 6455 WebSocket 服务端（仅本机 / 白名单来源）。"""
+"""零依赖 RFC 6455 WebSocket 服务端（仅本机 / 白名单来源）。
+
+协议要点（v4.10.16 修复）：
+- 帧读取严格按 RFC 6455：头部/扩展长度/掩码/载荷逐段 read_exact，允许任意 TCP 分段；
+- 客户端帧必须带掩码；分片消息重组；控制帧（Ping/Pong/Close）可穿插在分片之间且必须 FIN+<=125；
+- Ping 原样回显 payload 作为 Pong；Close 回显 Close 后断开；超长帧立即断开；
+- 多标签隔离：hello 可带 role(browser|tool) 与 clientId；桌面只绑定 active browser，
+  普通广播只发给 active browser 与本地工具（托盘热键），定向消息只发给 target clientId。
+"""
 
 import base64
 import hashlib
@@ -26,14 +34,21 @@ PID_FILENAME = 'thief_bar.pid'
 # 零依赖轻量 RFC 6455 WebSocket 服务端实现
 # ------------------------------------------------------------------------------------
 class SimpleWebSocketServer:
-    def __init__(self, host, port, on_message_callback, token='', allowed_origins=None, on_auth_callback=None):
+    def __init__(self, host, port, on_message_callback, token='', allowed_origins=None,
+                 on_auth_callback=None, on_client_event=None):
         self.host = host
         self.port = port
         self.on_message = on_message_callback
         self.on_auth = on_auth_callback
+        self.on_client_event = on_client_event
         self.token = token
         self.allowed_origins = self._normalize_origins(allowed_origins or [])
-        self.clients = {}  # sock -> {'authed': bool, 'queue': queue.Queue}；发送统一走队列，避免慢客户端拖住广播
+        # sock -> {'authed','queue','role','client_id','chat_id'}
+        self.clients = {}
+        self.active_sock = None
+        self.active_client_id = None
+        self.last_active_client_id = None
+        self._id_seq = 0
         self.server_sock = None
         self.running = False
         self.lock = threading.Lock()
@@ -98,6 +113,34 @@ class SimpleWebSocketServer:
     def _send_json(self, sock, data_dict):
         sock.sendall(self._encode_text_frame(json.dumps(data_dict, ensure_ascii=False)))
 
+    def _notify_event(self, event):
+        cb = self.on_client_event
+        if not cb:
+            return
+        try:
+            cb(dict(event))
+        except Exception:
+            pass
+
+    def _notify_auth(self):
+        cb = self.on_auth
+        if not cb:
+            return
+        try:
+            cb()
+        except Exception:
+            pass
+
+    def _dispatch_message(self, text, info):
+        cb = self.on_message
+        if not cb:
+            return
+        try:
+            cb(text, info)
+        except TypeError:
+            # 兼容只接收一个参数（text）的旧回调/测试桩
+            cb(text)
+
     def start(self):
         self.running = True
         t = threading.Thread(target=self._run_server, daemon=True)
@@ -124,13 +167,47 @@ class SimpleWebSocketServer:
             except Exception:
                 break
 
+    @staticmethod
+    def _recv_exact(sock, n):
+        """精确读满 n 字节；对端提前关闭返回 None；超时抛出 socket.timeout。"""
+        if n <= 0:
+            return b''
+        chunks = []
+        remaining = n
+        while remaining > 0:
+            chunk = sock.recv(remaining)
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b''.join(chunks)
+
+    def _enqueue_or_send(self, sock, frame, info=None):
+        """已认证连接统一走 sender 线程队列（避免双线程交错写帧），否则直接发送。"""
+        if info is not None and info.get('authed'):
+            q = info.get('queue')
+            if q is not None:
+                try:
+                    q.put_nowait(frame)
+                    return True
+                except queue.Full:
+                    return False
+        try:
+            sock.sendall(frame)
+            return True
+        except Exception:
+            return False
+
     def _handle_client(self, sock):
         authenticated = False
         try:
             sock.settimeout(5)
             req = b""
             while b"\r\n\r\n" not in req:
-                chunk = sock.recv(1024)
+                try:
+                    chunk = sock.recv(1024)
+                except socket.timeout:
+                    return
                 if not chunk:
                     return
                 req += chunk
@@ -166,87 +243,210 @@ class SimpleWebSocketServer:
             sock.sendall(resp.encode('utf-8'))
 
             with self.lock:
-                self.clients[sock] = {'authed': False, 'queue': queue.Queue(maxsize=256)}
+                self.clients[sock] = {
+                    'authed': False,
+                    'queue': queue.Queue(maxsize=256),
+                    'role': None,
+                    'client_id': None,
+                    'chat_id': None,
+                }
             print("[WebSocket Server] 客户端已连接，等待 hello 认证...", flush=True)
 
-            sock.settimeout(10)
-            while self.running:
-                head = sock.recv(2)
-                if not head or len(head) < 2:
+            sock.settimeout(30)
+            frag_opcode = None
+            frag_buf = bytearray()
+            close_after = False
+
+            while self.running and not close_after:
+                # ---- 读帧头（允许空闲超时，等待下一条消息）----
+                try:
+                    head = self._recv_exact(sock, 2)
+                except socket.timeout:
+                    continue
+                if head is None:
                     break
                 b1, b2 = head[0], head[1]
+                fin = (b1 & 0x80) != 0
+                rsv = b1 & 0x70
                 opcode = b1 & 0x0F
                 masked = (b2 & 0x80) != 0
                 payload_len = b2 & 0x7F
 
-                if opcode == 0x8:
+                # ---- 校验 ----
+                if rsv:
                     break
-                elif opcode == 0x9:
-                    # 认证后发送统一由 sender 线程负责，pong 也走队列，避免两线程交错写帧
-                    info = self.clients.get(sock)
-                    if authenticated and info is not None:
-                        try:
-                            info['queue'].put_nowait(b"\x8a\x00")
-                        except queue.Full:
+                if not masked:
+                    # RFC 6455：客户端发来的帧必须带掩码
+                    break
+                if opcode not in (0x0, 0x1, 0x2, 0x8, 0x9, 0xA):
+                    break
+                is_control = opcode >= 0x8
+                if is_control and (not fin or payload_len > 125):
+                    break
+                if opcode == 0x0 and frag_opcode is None:
+                    break
+                if opcode in (0x1, 0x2) and frag_opcode is not None:
+                    break
+
+                try:
+                    if payload_len == 126:
+                        ext = self._recv_exact(sock, 2)
+                        if ext is None:
+                            break
+                        payload_len = struct.unpack(">H", ext)[0]
+                    elif payload_len == 127:
+                        ext = self._recv_exact(sock, 8)
+                        if ext is None:
+                            break
+                        payload_len = struct.unpack(">Q", ext)[0]
+                    if payload_len > WS_MAX_PAYLOAD:
+                        print("[WebSocket Server] 帧超过 1MB 上限，断开连接", flush=True)
+                        break
+                    masks = self._recv_exact(sock, 4)
+                    if masks is None:
+                        break
+                    if payload_len:
+                        payload = self._recv_exact(sock, payload_len)
+                        if payload is None:
                             break
                     else:
-                        sock.sendall(b"\x8a\x00")
-                    continue
-
-                if payload_len == 126:
-                    payload_len = struct.unpack(">H", sock.recv(2))[0]
-                elif payload_len == 127:
-                    payload_len = struct.unpack(">Q", sock.recv(8))[0]
-
-                if payload_len > WS_MAX_PAYLOAD:
-                    print("[WebSocket Server] 帧超过 1MB 上限，断开连接", flush=True)
+                        payload = b''
+                except socket.timeout:
+                    # 帧读到一半超时：无法再保持帧边界，直接断开
                     break
 
-                masks = sock.recv(4) if masked else None
-                payload = b""
-                while len(payload) < payload_len:
-                    chunk = sock.recv(payload_len - len(payload))
-                    if not chunk:
+                if payload:
+                    payload = bytes(b ^ masks[i % 4] for i, b in enumerate(payload))
+
+                # ---- 控制帧（可出现在分片消息中间）----
+                if opcode == 0x8:  # Close
+                    close_frame = bytes([0x88, min(len(payload), 125)]) + payload[:125]
+                    with self.lock:
+                        info = self.clients.get(sock)
+                    self._enqueue_or_send(sock, close_frame, info)
+                    time.sleep(0.05)
+                    break
+                if opcode == 0x9:  # Ping：原样回显 payload 作为 Pong
+                    pong = bytes([0x8A, len(payload)]) + payload
+                    with self.lock:
+                        info = self.clients.get(sock)
+                    self._enqueue_or_send(sock, pong, info)
+                    continue
+                if opcode == 0xA:  # Pong
+                    continue
+
+                # ---- 数据帧 / 分片重组 ----
+                if opcode in (0x1, 0x2):
+                    if not fin:
+                        frag_opcode = opcode
+                        frag_buf = bytearray(payload)
+                        continue
+                    data_opcode, data = opcode, payload
+                else:  # continuation
+                    frag_buf.extend(payload)
+                    if len(frag_buf) > WS_MAX_PAYLOAD:
+                        print("[WebSocket Server] 分片消息超过 1MB 上限，断开连接", flush=True)
                         break
-                    payload += chunk
+                    if not fin:
+                        continue
+                    data_opcode, data = frag_opcode, bytes(frag_buf)
+                    frag_opcode = None
+                    frag_buf = bytearray()
 
-                if masked and masks:
-                    decoded = bytearray(payload)
-                    for i in range(len(decoded)):
-                        decoded[i] ^= masks[i % 4]
-                    payload = bytes(decoded)
+                if data_opcode != 0x1:
+                    continue
+                try:
+                    text = data.decode('utf-8')
+                except UnicodeDecodeError:
+                    break
 
-                if opcode == 0x1:
+                if not authenticated:
                     try:
-                        text = payload.decode('utf-8')
-                        if not authenticated:
-                            data = json.loads(text)
-                            token = data.get('token')
-                            if (data.get('action') == 'hello' and isinstance(token, str)
-                                    and hmac.compare_digest(token.encode('utf-8'), self.token.encode('utf-8'))):
-                                authenticated = True
-                                with self.lock:
-                                    info = self.clients.get(sock)
-                                    if info is not None:
-                                        info['authed'] = True
-                                sock.settimeout(None)
-                                # hello_ok 必须先于 sender 线程启动发出，保证帧顺序
-                                self._send_json(sock, {'action': 'hello_ok'})
-                                threading.Thread(target=self._client_sender, args=(sock,), daemon=True).start()
-                                print("[WebSocket Server] 酒馆助手前端认证成功！", flush=True)
-                                if self.on_auth:
-                                    try:
-                                        self.on_auth()
-                                    except Exception:
-                                        pass
+                        hello = json.loads(text)
+                        token = hello.get('token')
+                        ok = (isinstance(hello, dict) and hello.get('action') == 'hello'
+                              and isinstance(token, str)
+                              and hmac.compare_digest(token.encode('utf-8'), self.token.encode('utf-8')))
+                    except Exception:
+                        ok = False
+                    if not ok:
+                        with self.lock:
+                            info = self.clients.get(sock)
+                        self._enqueue_or_send(sock, self._encode_text_frame(
+                            json.dumps({'action': 'hello_fail'}, ensure_ascii=False)), None)
+                        print("[WebSocket Server] hello 认证失败，断开连接", flush=True)
+                        break
+
+                    role = hello.get('role') if hello.get('role') in ('browser', 'tool') else 'browser'
+                    raw_cid = hello.get('clientId') or hello.get('client_id')
+                    client_id = raw_cid.strip()[:128] if isinstance(raw_cid, str) and raw_cid.strip() else None
+                    old_to_drop = None
+                    with self.lock:
+                        info = self.clients.get(sock)
+                        if info is None:
+                            return
+                        if client_id is None:
+                            self._id_seq += 1
+                            client_id = f"{role}-{self._id_seq}"
+                        active = None
+                        if role == 'browser':
+                            if self.active_sock is None or self.active_sock not in self.clients:
+                                # 没有活动标签页：首个认证的浏览器成为活动连接
+                                active = True
+                                self.active_sock = sock
+                                self.active_client_id = client_id
+                                self.last_active_client_id = client_id
+                            elif self.active_client_id == client_id:
+                                # 同一个标签页重连：旧连接被新连接取代
+                                old_sock = self.active_sock
+                                if old_sock is not sock:
+                                    old_to_drop = old_sock
+                                active = True
+                                self.active_sock = sock
+                                self.active_client_id = client_id
+                                self.last_active_client_id = client_id
                             else:
-                                self._send_json(sock, {'action': 'hello_fail'})
-                                print("[WebSocket Server] hello 认证失败，断开连接", flush=True)
-                                break
-                            continue
-                        self.on_message(text)
-                    except Exception as err:
-                        print(f"[WebSocket Server] 解析消息异常: {err}")
+                                # 其它标签页/其它聊天：只读观察者，不得抢走桌面绑定
+                                active = False
+                        info.update(authed=True, role=role, client_id=client_id, active=active)
+                        authenticated = True
+                        # 先登记再发 hello_ok，sender 线程随后启动，保证 hello_ok 是首帧
+                        hello_frame = self._encode_text_frame(json.dumps({
+                            'action': 'hello_ok',
+                            'clientId': client_id,
+                            'role': role,
+                            'active': active,
+                        }, ensure_ascii=False))
+                    sock.settimeout(None)
+                    sock.sendall(hello_frame)
+                    threading.Thread(target=self._client_sender, args=(sock,), daemon=True).start()
+                    print(f"[WebSocket Server] 认证成功 role={role} clientId={client_id} active={active}", flush=True)
+                    if old_to_drop is not None:
+                        self._drop_client(old_to_drop)
+                    self._notify_auth()
+                    self._notify_event({
+                        'event': 'client_auth', 'clientId': client_id, 'role': role,
+                        'active': active, 'replaced': old_to_drop is not None,
+                    })
+                    continue
+
+                # ---- 已认证消息：只转发活动浏览器与本地工具 ----
+                with self.lock:
+                    info = self.clients.get(sock)
+                    if info is None:
+                        break
+                    if info.get('role') == 'tool':
+                        forward = True
+                    else:
+                        forward = (self.active_sock is sock)
+                    public_info = {
+                        'clientId': info.get('client_id'),
+                        'role': info.get('role'),
+                        'chatId': info.get('chat_id'),
+                        'active': forward,
+                    }
+                if forward:
+                    self._dispatch_message(text, public_info)
 
         except Exception:
             pass
@@ -257,6 +457,12 @@ class SimpleWebSocketServer:
     def _drop_client(self, sock):
         with self.lock:
             info = self.clients.pop(sock, None)
+            was_active = False
+            if info is not None and self.active_sock is sock:
+                was_active = True
+                self.active_sock = None
+                self.active_client_id = None
+                self.last_active_client_id = info.get('client_id')
         if info is not None:
             try:
                 info['queue'].put_nowait(None)  # 唤醒 sender 线程退出
@@ -270,6 +476,13 @@ class SimpleWebSocketServer:
             sock.close()
         except Exception:
             pass
+        if info is not None and info.get('authed'):
+            self._notify_event({
+                'event': 'client_disconnect',
+                'clientId': info.get('client_id'),
+                'role': info.get('role'),
+                'was_active': was_active,
+            })
 
     @staticmethod
     def _send_frame_with_timeout(sock, frame, timeout=5.0):
@@ -307,13 +520,79 @@ class SimpleWebSocketServer:
                 self._drop_client(sock)
                 break
 
+    # ------------------------------------------------------------------------------------
+    # 连接绑定管理（供桌面端 core 调用）
+    # ------------------------------------------------------------------------------------
+    def select_client(self, client_id):
+        """显式把桌面绑定切换到指定 clientId 的已认证浏览器标签页。"""
+        if not client_id:
+            return False
+        target = None
+        old = None
+        old_client_id = None
+        with self.lock:
+            for s, info in self.clients.items():
+                if info.get('authed') and info.get('role') == 'browser' and info.get('client_id') == client_id:
+                    target = s
+                    break
+            if target is None:
+                return False
+            old = self.active_sock
+            if old is not None and old != target:
+                old_info = self.clients.get(old)
+                old_client_id = old_info.get('client_id') if old_info else None
+            self.active_sock = target
+            self.active_client_id = client_id
+            self.last_active_client_id = client_id
+        if old_client_id:
+            self.broadcast({'action': 'client_role', 'active': False, 'target': old_client_id})
+        self.broadcast({'action': 'client_role', 'active': True, 'target': client_id})
+        self._notify_event({'event': 'active_changed', 'clientId': client_id, 'role': 'browser'})
+        return True
+
+    def _client_id_of(self, sock):
+        with self.lock:
+            info = self.clients.get(sock)
+            return info.get('client_id') if info else None
+
+    def list_clients(self):
+        with self.lock:
+            return [
+                {'clientId': info.get('client_id'), 'role': info.get('role'), 'active': info.get('active')}
+                for info in self.clients.values() if info.get('authed')
+            ]
+
+    def get_active_client_id(self):
+        with self.lock:
+            return self.active_client_id
+
     def broadcast(self, data_dict):
+        """广播/定向发送。
+
+        - data_dict 含 target（clientId）时只发给当个连接（任意角色，含观察者）；
+        - 否则只发给 active browser 与 role=tool 的本地工具连接（托盘热键需要回执）。
+        """
+        target = data_dict.get('target') if isinstance(data_dict, dict) else None
         frame = self._encode_text_frame(json.dumps(data_dict, ensure_ascii=False))
         queued = False
         stalled = []
         with self.lock:
-            for sock, info in self.clients.items():
-                if not info['authed']:
+            socks = []
+            if target:
+                socks = [
+                    s for s, info in self.clients.items()
+                    if info.get('authed') and info.get('client_id') == target
+                ]
+            else:
+                if (self.active_sock is not None and self.active_sock in self.clients
+                        and self.clients[self.active_sock].get('authed')):
+                    socks.append(self.active_sock)
+                for s, info in self.clients.items():
+                    if info.get('authed') and info.get('role') == 'tool' and s not in socks:
+                        socks.append(s)
+            for sock in socks:
+                info = self.clients.get(sock)
+                if info is None:
                     continue
                 try:
                     info['queue'].put_nowait(frame)

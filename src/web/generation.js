@@ -87,6 +87,90 @@ import { syncToDesktop } from './bridge.js';
     if (text) return runGeneration('/trigger', text);
   }
 
+  // 桌面端「发送回复」事务：带 requestId 幂等；先回执 accepted，用户消息真正写入后再回执 committed。
+  function sendReplyReceipt(data, status, reason) {
+    try {
+      if (!STATE.wsClient || STATE.wsClient.readyState !== WebSocket.OPEN) return;
+      const requestId = data && typeof data.requestId === 'string' ? data.requestId : '';
+      if (!requestId) return;
+      const payload = { action: 'reply_result', requestId, status };
+      if (reason) payload.reason = reason;
+      if (data && data.target) payload.target = data.target;
+      STATE.wsClient.send(JSON.stringify(payload));
+    } catch (e) {}
+  }
+
+  async function handleReplyRequest(data) {
+    const requestId = data && typeof data.requestId === 'string' ? data.requestId : '';
+    if (data?.target && STATE.clientId && data.target !== STATE.clientId) {
+      sendReplyReceipt(data, 'rejected', 'target_mismatch');
+      return;
+    }
+    if (STATE.wsBridgeActive === false) {
+      sendReplyReceipt(data, 'rejected', 'target_mismatch');
+      return;
+    }
+    const text = typeof data?.text === 'string' ? data.text.trim() : '';
+    if (!text) {
+      sendReplyReceipt(data, 'rejected', 'empty');
+      return;
+    }
+    const txs = STATE.replyTransactions || (STATE.replyTransactions = {});
+    if (requestId) {
+      const prev = txs[requestId];
+      if (prev === 'committed') {
+        // 回执丢过一次也没关系：只重发 committed，绝不重复创建用户消息
+        sendReplyReceipt(data, 'committed');
+        return;
+      }
+      if (prev === 'in_flight') return;
+    }
+    if (typeof data?.chatId === 'string' && data.chatId && getActiveChatId() !== data.chatId) {
+      sendReplyReceipt(data, 'rejected', 'chat_changed');
+      return;
+    }
+    if (STATE.isGenerating) {
+      sendReplyReceipt(data, 'rejected', 'busy');
+      return;
+    }
+    if (typeof createChatMessages !== 'function') {
+      sendReplyReceipt(data, 'rejected', 'write_failed');
+      return;
+    }
+    if (requestId) {
+      txs[requestId] = 'in_flight';
+      sendReplyReceipt(data, 'accepted');
+    }
+    try {
+      await createChatMessages([{ role: 'user', message: text }]);
+    } catch (e) {
+      console.warn('[ST-Thief-Book] 写入用户消息失败:', e);
+      if (requestId) {
+        delete txs[requestId];
+        sendReplyReceipt(data, 'rejected', 'write_failed');
+      }
+      return;
+    }
+    if (requestId) {
+      txs[requestId] = 'committed';
+      const keys = Object.keys(txs);
+      if (keys.length > 50) keys.slice(0, keys.length - 50).forEach(k => { if (txs[k] === 'committed') delete txs[k]; });
+      sendReplyReceipt(data, 'committed');
+    }
+    STATE.followLatest = true;
+    if (STATE.isGenerating) return;
+    const attempt = beginGeneration('/trigger', true);
+    try {
+      attempt.before = lastGenerationMessage();
+      if (typeof triggerSlash !== 'function') throw new Error('酒馆助手未提供生成接口');
+      await triggerSlash('/trigger await=true');
+      finishGeneration(attempt);
+    } catch (e) {
+      console.warn('[ST-Thief-Book] 生成请求失败:', e);
+      finishGeneration(attempt, 'failed');
+    }
+  }
+
   function swipeMessage() {
     return runGeneration('/swipe');
   }
@@ -125,6 +209,8 @@ export {
   finishGeneration,
   runGeneration,
   submitReply,
+  sendReplyReceipt,
+  handleReplyRequest,
   swipeMessage,
   retryGeneration,
   stopGeneration

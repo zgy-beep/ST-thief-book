@@ -80,6 +80,11 @@ class ConfigMixin:
         self._resume_chat_id = None
         self._legacy_width = None
         self._synced_once = False
+        self._bound_client_id = None
+        self._bound_chat_id = None
+        self._pending_reply = None
+        self._pending_reply_job = None
+        self._boss_seq = 0
         self._dock_edge = None
         self._dock_pos = None
         self._hidden = False
@@ -102,6 +107,7 @@ class ConfigMixin:
             'showUserMessages': False,
             'filterActions': False,
             'filterMode': 'pure',
+            'strictWhitelist': True,
             'pagedReading': True,
             'fontSize': 9,
             'chinesePunctuation': False,
@@ -148,7 +154,8 @@ class ConfigMixin:
         self.server = SimpleWebSocketServer(
             WS_HOST, WS_PORT, self._on_ws_message, token=self.bridge_token,
             allowed_origins=self.config.get('allowedOrigins', []),
-            on_auth_callback=self._on_ws_authed
+            on_auth_callback=self._on_ws_authed,
+            on_client_event=self._on_ws_client_event,
         )
         self.server.start()
         if self.server.allowed_origins:
@@ -157,7 +164,24 @@ class ConfigMixin:
         self._start_idle_watch()
         self.root.after(600, self._eval_dock)
 
+    @staticmethod
+    def _fallback_config_path():
+        home = os.environ.get("HOME") or os.path.expanduser("~")
+        return home.rstrip("\\/") + "/.st_thief_bar_config.json"
+
+    def _resolve_config_path_for_load(self):
+        """主配置不存在但 HOME 备用配置存在（上次保存失败/主目录只读）时沿用备用。"""
+        path = self.config_file
+        fallback = ConfigMixin._fallback_config_path()
+        try:
+            same = os.path.abspath(path) == os.path.abspath(fallback)
+        except Exception:
+            same = False
+        if not same and not os.path.exists(path) and os.path.isfile(fallback):
+            self.config_file = fallback
+
     def _load_config(self):
+        ConfigMixin._resolve_config_path_for_load(self)
         try:
             if os.path.exists(self.config_file):
                 with open(self.config_file, 'r', encoding='utf-8') as f:
@@ -176,16 +200,20 @@ class ConfigMixin:
                                   'filterActions', 'filterMode', 'allowedOrigins', 'pagedReading', 'autoHide']:
                             if k in saved:
                                 self.config[k] = saved[k]
+                        if isinstance(saved.get('strictWhitelist'), bool):
+                            self.config['strictWhitelist'] = saved['strictWhitelist']
                         if isinstance(saved.get('chinesePunctuation'), bool):
                             self.config['chinesePunctuation'] = saved['chinesePunctuation']
                         self._merge_sync_config({k: saved.get(k) for k in ('tagWhitelist', 'tagBlacklist')})
-                        fs = self._clamp_font_size(saved.get('fontSize'))
+                        clamp_fs = getattr(self, '_clamp_font_size', None)
+                        fs = clamp_fs(saved.get('fontSize')) if callable(clamp_fs) else saved.get('fontSize')
                         if fs is not None:
                             self.config['fontSize'] = fs
                         sec = saved.get('autoReadSec')
                         if isinstance(sec, int) and not isinstance(sec, bool) and 0 <= sec <= 60:
                             self.config['autoReadSec'] = sec
-                        idle_sec = self._clamp_auto_boss(saved.get('autoBossSec'))
+                        clamp_idle = getattr(self, '_clamp_auto_boss', None)
+                        idle_sec = clamp_idle(saved.get('autoBossSec')) if callable(clamp_idle) else saved.get('autoBossSec')
                         if idle_sec is not None:
                             self.config['autoBossSec'] = idle_sec
                         if saved.get('bossStyle') in BOSS_STYLES:
@@ -240,6 +268,7 @@ class ConfigMixin:
             'tagBlacklist': self.config.get('tagBlacklist', []),
             'filterActions': self.config.get('filterActions', False),
             'filterMode': self.config.get('filterMode', 'pure'),
+            'strictWhitelist': self.config.get('strictWhitelist', True),
             'allowedOrigins': self.config.get('allowedOrigins', []),
             'pagedReading': self.config.get('pagedReading', True),
             'fontSize': self.config.get('fontSize', 9),
@@ -258,7 +287,7 @@ class ConfigMixin:
             self._atomic_write_json(self.config_file, data)
         except Exception:
             try:
-                home_cfg = os.path.join(os.path.expanduser("~"), ".st_thief_bar_config.json")
+                home_cfg = ConfigMixin._fallback_config_path()
                 self._atomic_write_json(home_cfg, data)
                 self.config_file = home_cfg
             except Exception as err:
@@ -362,6 +391,45 @@ class ConfigMixin:
         # WS 客户端线程回调：只做向 GUI 线程的 marshaling
         self.root.after(0, self._request_resume)
 
+    def _on_ws_client_event(self, info):
+        # WS 客户端线程回调：认证/断开/切换都是异步的，交回 GUI 线程再改绑定状态
+        try:
+            self.root.after(0, self._apply_client_event, dict(info or {}))
+        except Exception:
+            pass
+
+    def _apply_client_event(self, info):
+        try:
+            event = info.get('event')
+            cid = info.get('clientId')
+            if event in ('client_auth', 'active_changed') and info.get('active'):
+                if cid != self._bound_client_id:
+                    self._bound_client_id = cid
+                    self._bound_chat_id = None
+                    pending = getattr(self, '_pending_reply', None)
+                    if isinstance(pending, dict) and pending.get('target') and pending.get('target') != cid:
+                        # 目标标签页变了：草稿仍留在输入框里，但不再沿用旧事务
+                        self._cancel_pending_reply_job()
+                        self._pending_reply = None
+                        self._remove_pending_reply_file()
+                        self.flash_hint("酒馆标签页已切换，草稿已保留，请确认后重新发送")
+                self._send_boss_state()
+            elif event == 'client_disconnect' and info.get('was_active') and cid == self._bound_client_id:
+                self._bound_client_id = None
+                self._bound_chat_id = None
+                # 待确认草稿保留；未写入前不自动重发，重连后可继续核对
+        except Exception as e:
+            print(f"[Client Event Error]: {e}", flush=True)
+
+    def _send_boss_state(self):
+        try:
+            self.server.broadcast({
+                'action': 'boss_state', 'state': bool(self.is_boss_key),
+                'seq': getattr(self, '_boss_seq', 0),
+            })
+        except Exception:
+            pass
+
     def _request_resume(self):
         self.server.broadcast({'action': 'set_window_width', 'barWidth': self.width})
         if self._synced_once and self._resume_offset is None:
@@ -384,7 +452,7 @@ class ConfigMixin:
         self._resume_offset = None
         self._resume_chat_id = None
 
-    _BOOL_CONFIG_KEYS = {'minimalMode', 'showUserMessages', 'enableWhitelist', 'filterActions', 'privacyMode', 'pagedReading', 'autoHide'}
+    _BOOL_CONFIG_KEYS = {'minimalMode', 'showUserMessages', 'enableWhitelist', 'filterActions', 'privacyMode', 'pagedReading', 'autoHide', 'strictWhitelist'}
     _ENUM_CONFIG_KEYS = {
         'layoutMode': {'single', 'double'},
         'charNameMode': {'compact', 'hidden', 'full'},
@@ -414,14 +482,117 @@ class ConfigMixin:
             elif k in ('tagWhitelist', 'tagBlacklist') and isinstance(v, list):
                 self.config[k] = self._clean_tag_list(v)
 
-    def _on_ws_message(self, text):
-        # 导航、同步与翻屏都在 GUI 线程更新同一份阅读状态。
-        self.root.after(0, self._apply_ws_message, text)
+    # ---------------- 回复事务（草稿持久化 / 回执确认） ----------------
+    def _pending_reply_file(self):
+        return os.path.join(os.path.dirname(self.config_file), 'thief_bar_pending_reply.json')
 
-    def _apply_ws_message(self, text):
+    def _persist_pending_reply(self, pending):
+        try:
+            self._atomic_write_json(self._pending_reply_file(), pending)
+        except Exception:
+            pass
+
+    def _remove_pending_reply_file(self):
+        try:
+            os.remove(self._pending_reply_file())
+        except OSError:
+            pass
+
+    def _cancel_pending_reply_job(self):
+        job = getattr(self, '_pending_reply_job', None)
+        root = getattr(self, 'root', None)
+        if job is not None and root is not None:
+            try:
+                root.after_cancel(job)
+            except Exception:
+                pass
+        self._pending_reply_job = None
+
+    def _arm_pending_reply_timeout(self, request_id, delay=8000):
+        self._cancel_pending_reply_job()
+        root = getattr(self, 'root', None)
+        if root is None:
+            return
+        try:
+            self._pending_reply_job = root.after(delay, self._pending_reply_timeout, request_id)
+        except Exception:
+            self._pending_reply_job = None
+
+    def _pending_reply_timeout(self, request_id):
+        self._pending_reply_job = None
+        p = getattr(self, '_pending_reply', None)
+        if isinstance(p, dict) and p.get('requestId') == request_id and p.get('status') in ('sent', 'accepted'):
+            p['status'] = 'unknown'
+            self._persist_pending_reply(p)
+            self.flash_hint("未收到酒馆确认，草稿已保留；再次发送会复用同一次请求")
+
+    def _handle_reply_result(self, data, info=None):
+        rid = data.get('requestId')
+        status = data.get('status')
+        p = getattr(self, '_pending_reply', None)
+        if not isinstance(p, dict) or p.get('requestId') != rid:
+            return
+        if info is not None and info.get('role') != 'browser':
+            return
+        if info is not None and p.get('target') and info.get('clientId') and info['clientId'] != p['target']:
+            return
+        if status == 'accepted':
+            if p.get('status') in ('sent', 'unknown'):
+                p['status'] = 'accepted'
+                self._persist_pending_reply(p)
+                self.flash_hint("酒馆已受理，等待写入…")
+            return
+        if status == 'committed':
+            self._cancel_pending_reply_job()
+            try:
+                current = self.entry_reply.get().strip()
+            except Exception:
+                current = None
+            if current is None or current == p.get('text'):
+                try:
+                    self.entry_reply.delete(0, tk.END)
+                except Exception:
+                    pass
+                self._boss_reply_user = False
+            self._pending_reply = None
+            self._remove_pending_reply_file()
+            self.flash_hint("已写入酒馆并提交生成")
+            return
+        if status in ('rejected', 'unknown'):
+            self._cancel_pending_reply_job()
+            reason = data.get('reason', '')
+            messages = {
+                'busy': "酒馆正在生成，草稿已保留，请稍后重试",
+                'chat_changed': "酒馆当前聊天已变化，草稿已保留，请确认后重试",
+                'write_failed': "写入酒馆失败，草稿已保留，可重试",
+                'target_mismatch': "酒馆标签页已变化，草稿已保留，请确认后重试",
+            }
+            self._pending_reply = None
+            self._remove_pending_reply_file()
+            self.flash_hint(messages.get(reason, "酒馆未接收，草稿已保留，可重试"))
+
+    def _on_ws_message(self, text, info=None):
+        # 导航、同步与翻屏都在 GUI 线程更新同一份阅读状态。
+        self.root.after(0, self._apply_ws_message, text, info)
+
+    def _apply_ws_message(self, text, info=None):
         try:
             data = json.loads(text)
             action = data.get('action')
+            if action == 'reply_result':
+                self._handle_reply_result(data, info)
+                return
+            if action == 'set_boss':
+                desired = data.get('state')
+                if info is not None and info.get('role') != 'browser':
+                    return
+                self.toggle_boss(desired if isinstance(desired, bool) else None)
+                if data.get('requestId') is not None:
+                    self.server.broadcast({
+                        'action': 'boss_ack', 'requestId': data.get('requestId'),
+                        'state': bool(self.is_boss_key),
+                    })
+                return
             if action == 'toggle_minimal_mode':
                 if 'minimalMode' in data:
                     self.config['minimalMode'] = bool(data['minimalMode'])
@@ -482,6 +653,18 @@ class ConfigMixin:
                 new_floor = data.get('floor', 0)
                 new_cur = data.get('curIdx', 1)
                 chat_id = data.get('chatId', self._chat_id)
+                if info is not None and info.get('role') == 'browser':
+                    cid = info.get('clientId')
+                    if cid and self._bound_client_id and cid != self._bound_client_id:
+                        # 旧标签页/观察者的迟到快照，不能改动当前阅读状态
+                        return
+                    pending = getattr(self, '_pending_reply', None)
+                    if (isinstance(pending, dict) and pending.get('status') in ('sent', 'accepted')
+                            and pending.get('chatId') and chat_id != pending.get('chatId')):
+                        # 回复事务未确认期间，拒绝其他聊天的快照把状态切走
+                        return
+                    if isinstance(chat_id, str) and chat_id:
+                        self._bound_chat_id = chat_id
                 chat_changed = chat_id != self._chat_id
                 self._chat_id = chat_id
                 if chat_changed:
@@ -537,7 +720,8 @@ class ConfigMixin:
                 self.cur_idx = new_cur
                 self.total_sentences = data.get('totalSentences', 1)
                 self.current_sentence = new_sentence
-                self.is_boss_key = data.get('isBossKey', False)
+                # 伪装状态只由桌面本地或显式用户操作（set_boss / toggle_boss）改变；
+                # 普通 sync 里的 isBossKey 是网页快照，不能解除伪装。
                 self._apply_generation_status(data)
                 choices = data.get('replyChoices')
                 choices = tuple(s for s in choices[:12] if isinstance(s, str) and 0 < len(s) <= 2000) if isinstance(choices, list) else ()

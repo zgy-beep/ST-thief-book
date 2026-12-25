@@ -4,14 +4,15 @@
  * 由 src/web 模块化源码构建，请勿直接修改 dist/ 产物。
  */
 
-import { CONFIG, STATE } from './state.js';
+import { CONFIG, CONFIG_ENUMS, STATE } from './state.js';
 import { saveCurrentConfig, isBarWidth } from './config.js';
 import { flashStatusHint } from './host.js';
+import { sanitizeTagList } from './engine/filter.js';
 
 // 桌面端指令的业务回调由 main.js 注入：bridge 只负责连接与协议，不反向依赖上层模块。
 let handlers = {};
 
-export function setBridgeHandlers(next) {
+function setBridgeHandlers(next) {
   handlers = next || {};
 }
 
@@ -35,6 +36,7 @@ export function setBridgeHandlers(next) {
     }
     STATE.wsConnecting = false;
     STATE.wsAuthenticated = false;
+    STATE.wsBridgeActive = true;
   }
 
   function toggleDesktopSync(forcedState) {
@@ -80,7 +82,10 @@ export function setBridgeHandlers(next) {
         STATE.wsAuthenticated = false;
         console.log('[ST-Thief-Book] 已连接桌面端，发送 hello 认证...');
         try {
-          ws.send(JSON.stringify({ action: 'hello', token: CONFIG.bridgeToken }));
+          ws.send(JSON.stringify({
+            action: 'hello', token: CONFIG.bridgeToken, role: 'browser',
+            clientId: ensureClientId(), chatId: STATE.chatId || undefined
+          }));
         } catch (e) {}
       };
 
@@ -88,7 +93,14 @@ export function setBridgeHandlers(next) {
         try {
           const data = JSON.parse(e.data);
           if (data.action === 'hello_ok') {
+            if (typeof data.clientId === 'string' && data.clientId) STATE.clientId = data.clientId;
             STATE.wsAuthenticated = true;
+            STATE.wsBridgeActive = data.active !== false;
+            if (!STATE.wsBridgeActive) {
+              console.log('[ST-Thief-Book] 桌面端已有活动标签页，本页作为观察者连接');
+              flashStatusHint('👀 已有其他页面连接桌面端，本页仅观察，不干扰当前阅读');
+              return;
+            }
             console.log('[ST-Thief-Book] 桌面端桥接认证成功');
             flashStatusHint('🟢 桌面端认证成功，同步已开启');
             syncToDesktop();
@@ -100,13 +112,30 @@ export function setBridgeHandlers(next) {
             return;
           }
           if (!STATE.wsAuthenticated) return;
+          if (data.action === 'client_role') {
+            if (data.target && STATE.clientId && data.target !== STATE.clientId) return;
+            STATE.wsBridgeActive = data.active === true;
+            if (STATE.wsBridgeActive) {
+              flashStatusHint('🟢 已切换到本页作为活动标签页');
+              syncToDesktop();
+            } else {
+              flashStatusHint('👀 本页已转为观察者，不再向桌面端发送快照');
+            }
+            return;
+          }
           if (data.action === 'next') handlers.next?.();
           else if (data.action === 'prev') handlers.prev?.();
-          else if (data.action === 'boss') handlers.boss?.();
+          else if (data.action === 'boss') {
+            if (typeof data.state === 'boolean') handlers.bossState?.(data.state);
+            else handlers.boss?.();
+          }
+          else if (data.action === 'boss_state') {
+            if (typeof data.state === 'boolean') handlers.bossState?.(data.state);
+          }
           else if (data.action === 'swipe') handlers.swipe?.();
           else if (data.action === 'retry_generation') handlers.retry?.();
           else if (data.action === 'stop') handlers.stop?.();
-          else if (data.action === 'reply') handlers.reply?.(data.text);
+          else if (data.action === 'reply') handlers.reply?.(data.text, data);
           else if (data.action === 'open_settings') handlers.openSettings?.();
           else if (data.action === 'jump_floor') handlers.jumpFloor?.(data.floor);
           else if (data.action === 'resume') handlers.resume?.(data);
@@ -136,10 +165,11 @@ export function setBridgeHandlers(next) {
             if (CONFIG_ENUMS.wrapMode.includes(data.config.wrapMode)) CONFIG.wrapMode = data.config.wrapMode;
             if (typeof data.config.minimalMode === 'boolean') CONFIG.minimalMode = data.config.minimalMode;
             if (typeof data.config.privacyMode === 'boolean') CONFIG.privacyMode = data.config.privacyMode;
+            if (typeof data.config.strictWhitelist === 'boolean') CONFIG.strictWhitelist = data.config.strictWhitelist;
             if (CONFIG_ENUMS.layoutMode.includes(data.config.layoutMode)) CONFIG.layoutMode = data.config.layoutMode;
             if (typeof data.config.opacity === 'number') CONFIG.opacity = Math.max(0.15, Math.min(1, data.config.opacity));
             saveCurrentConfig();
-            refreshLatestMessage(true);
+            if (typeof handlers.refreshLatest === 'function') handlers.refreshLatest();
           }
         } catch (err) {
           console.warn('[ST-Thief-Book] 处理桌面端消息错误:', err);
@@ -151,6 +181,7 @@ export function setBridgeHandlers(next) {
         STATE.wsClient = null;
         STATE.wsConnecting = false;
         STATE.wsAuthenticated = false;
+        STATE.wsBridgeActive = true;
 
         // 只有当用户依然开启了桌面同步时，才温和安排重连，若未开启则完全静默
         if (CONFIG.enableDesktopSync) {
@@ -178,7 +209,7 @@ export function setBridgeHandlers(next) {
   }
 
   function syncToDesktop(pageEdge, floorRequest = null, resumeFloor = null) {
-    if (!CONFIG.enableDesktopSync || !STATE.wsAuthenticated || !STATE.wsClient || STATE.wsClient.readyState !== WebSocket.OPEN) return;
+    if (!CONFIG.enableDesktopSync || !STATE.wsAuthenticated || STATE.wsBridgeActive === false || !STATE.wsClient || STATE.wsClient.readyState !== WebSocket.OPEN) return;
 
     try {
       if (CONFIG.barWidthPending) {
@@ -202,6 +233,7 @@ export function setBridgeHandlers(next) {
         floorRequest,
         resumeFloor,
         chatId: STATE.chatId,
+        clientId: STATE.clientId,
         isBossKey: STATE.isBossKey,
         isGenerating: STATE.isGenerating,
         generationId: STATE.generationId,
@@ -217,6 +249,7 @@ export function setBridgeHandlers(next) {
           tagBlacklist: CONFIG.tagBlacklist,
           filterActions: CONFIG.filterActions,
           filterMode: CONFIG.filterMode,
+          strictWhitelist: CONFIG.strictWhitelist,
           charNameMode: CONFIG.charNameMode,
           wrapMode: CONFIG.wrapMode,
           minimalMode: CONFIG.minimalMode,
@@ -229,11 +262,40 @@ export function setBridgeHandlers(next) {
     } catch (e) {}
   }
 
+  // 每个标签页一个稳定的 clientId（sessionStorage：刷新保持、新标签页独立、不共享）。
+  function ensureClientId() {
+    if (STATE.clientId) return STATE.clientId;
+    let id = '';
+    try {
+      id = sessionStorage.getItem('ST_THIEF_CLIENT_ID') || '';
+      if (!id) {
+        id = 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+        sessionStorage.setItem('ST_THIEF_CLIENT_ID', id);
+      }
+    } catch (e) {
+      id = 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    }
+    STATE.clientId = id;
+    return id;
+  }
+
+  function sendBridgeMessage(payload) {
+    try {
+      if (!STATE.wsClient || STATE.wsClient.readyState !== WebSocket.OPEN) return false;
+      STATE.wsClient.send(JSON.stringify(payload));
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
 
 export {
   stopDesktopBridge,
   toggleDesktopSync,
   setBridgeHandlers,
   initDesktopBridge,
-  syncToDesktop
+  syncToDesktop,
+  ensureClientId,
+  sendBridgeMessage
 };

@@ -14,7 +14,8 @@ import { sanitizeTagList } from './engine/filter.js';
   // 读取持久化配置
   function loadSavedConfig() {
     try {
-      const raw = localStorage.getItem('ST_THIEF_CONFIG_V3') || localStorage.getItem('ST_THIEF_CONFIG_V2');
+      const rawV3 = localStorage.getItem('ST_THIEF_CONFIG_V3');
+      const raw = rawV3 || localStorage.getItem('ST_THIEF_CONFIG_V2');
       if (raw) {
         const saved = JSON.parse(raw);
         if (typeof saved.enableDesktopSync === 'boolean') {
@@ -25,8 +26,11 @@ import { sanitizeTagList } from './engine/filter.js';
         }
         if (Array.isArray(saved.tagBlacklist)) {
           const cleanedBlacklist = sanitizeTagList(saved.tagBlacklist) || [];
-          const merged = Array.from(new Set([...DEFAULT_TAG_BLACKLIST, ...cleanedBlacklist]));
-          CONFIG.tagBlacklist = merged;
+          // 默认黑名单只在首次使用（无存档）或从 V2 老配置升级时合并一次；
+          // V3 起用户删掉/清空的默认项必须原样保留，不能每次读取又并回来。
+          CONFIG.tagBlacklist = rawV3
+            ? cleanedBlacklist
+            : Array.from(new Set([...DEFAULT_TAG_BLACKLIST, ...cleanedBlacklist]));
         }
         if (Array.isArray(saved.tagWhitelist)) {
           const cleanedWhitelist = sanitizeTagList(saved.tagWhitelist);
@@ -37,6 +41,9 @@ import { sanitizeTagList } from './engine/filter.js';
         }
         if (typeof saved.enableWhitelist === 'boolean') {
           CONFIG.enableWhitelist = saved.enableWhitelist;
+        }
+        if (typeof saved.strictWhitelist === 'boolean') {
+          CONFIG.strictWhitelist = saved.strictWhitelist;
         }
         if (typeof saved.filterActions === 'boolean') {
           CONFIG.filterActions = saved.filterActions;
@@ -80,8 +87,10 @@ import { sanitizeTagList } from './engine/filter.js';
         bridgeToken: CONFIG.bridgeToken,
         showUserMessages: CONFIG.showUserMessages,
         enableWhitelist: CONFIG.enableWhitelist,
+        strictWhitelist: CONFIG.strictWhitelist,
         tagWhitelist: CONFIG.tagWhitelist,
         tagBlacklist: CONFIG.tagBlacklist,
+        removedDefaults: DEFAULT_TAG_BLACKLIST.filter(t => !CONFIG.tagBlacklist.includes(t)),
         filterActions: CONFIG.filterActions,
         filterMode: CONFIG.filterMode,
         charNameMode: CONFIG.charNameMode,
@@ -103,9 +112,15 @@ import { sanitizeTagList } from './engine/filter.js';
     } catch (e) {}
   }
 
+  // 恢复默认黑名单（显式用户动作；把被删掉的默认标签加回来）
+  function restoreDefaultTagBlacklist() {
+    CONFIG.tagBlacklist = [...DEFAULT_TAG_BLACKLIST];
+    saveCurrentConfig();
+  }
 
 export {
   isBarWidth,
   loadSavedConfig,
-  saveCurrentConfig
+  saveCurrentConfig,
+  restoreDefaultTagBlacklist
 };

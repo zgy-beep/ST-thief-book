@@ -365,6 +365,7 @@ import { buildFloorReport } from '../diag.js';
     const barWidthVal = CONFIG.barWidth || 840;
 
     const wlChecked = CONFIG.enableWhitelist ? 'checked' : '';
+    const strictChecked = CONFIG.strictWhitelist !== false ? 'checked' : '';
     const minChecked = CONFIG.minimalMode ? 'checked' : '';
     const privacyChecked = CONFIG.privacyMode ? 'checked' : '';
     const userMsgChecked = CONFIG.showUserMessages ? 'checked' : '';
@@ -422,14 +423,18 @@ import { buildFloorReport } from '../diag.js';
               <span class="tb-wl-chip" data-tag="text">+text</span>
               <span class="tb-wl-chip" data-tag="正文">+正文</span>
             </div>
-            <div class="st-thief-hint">优先提取白名单标签内的正文内容；未匹配任何白名单时安全降级读取全文。</div>
+            <label class="st-thief-checkbox-item" style="margin-top:6px;">
+              <input type="checkbox" id="setting-strict-whitelist" ${strictChecked} />
+              <span>严格白名单：命中容器时只显示容器正文（再短也不降级；完全未命中才回退遮罩后的可见正文）</span>
+            </label>
+            <div class="st-thief-hint">优先提取白名单标签内的正文内容；未匹配任何白名单时安全降级读取全文（黑名单始终生效）。</div>
           </div>
 
           <!-- 2. 黑名单剥离 -->
           <div class="st-thief-section">
             <div class="st-thief-section-header">
               <span class="st-thief-section-title" style="color:#f48771;">思考与元数据黑名单 (彻底清除标签及其内部内容)</span>
-              <span id="btn-clear-blacklist" class="st-thief-btn-link">清空黑名单</span>
+              <span><span id="btn-restore-blacklist" class="st-thief-btn-link">恢复默认黑名单</span> · <span id="btn-clear-blacklist" class="st-thief-btn-link">清空黑名单</span></span>
             </div>
             <textarea id="setting-blacklist" class="st-thief-textarea" placeholder="输入黑名单标签，以英文逗号分隔">${blacklistVal}</textarea>
             <div class="st-thief-current-chips" id="current-blacklist-chips"></div>
@@ -629,6 +634,14 @@ import { buildFloorReport } from '../diag.js';
       }
     });
 
+    modal.querySelector('#btn-restore-blacklist')?.addEventListener('click', () => {
+      const area = modal.querySelector('#setting-blacklist');
+      if (area) {
+        area.value = DEFAULT_TAG_BLACKLIST.join(', ');
+        syncCurrentChips();
+      }
+    });
+
     modal.querySelectorAll('.tb-wl-chip').forEach(chip => {
       chip.addEventListener('click', () => {
         const tag = chip.getAttribute('data-tag');
@@ -666,6 +679,8 @@ import { buildFloorReport } from '../diag.js';
       if (blArea) blArea.value = DEFAULT_TAG_BLACKLIST.join(', ');
       const wlEnable = modal.querySelector('#setting-enable-whitelist');
       if (wlEnable) wlEnable.checked = true;
+      const strictWl = modal.querySelector('#setting-strict-whitelist');
+      if (strictWl) strictWl.checked = true;
       const charMode = modal.querySelector('#setting-charmode');
       if (charMode) charMode.value = 'compact';
       const minMode = modal.querySelector('#setting-minimal-mode');
@@ -700,6 +715,7 @@ import { buildFloorReport } from '../diag.js';
       const wlArea = modal.querySelector('#setting-whitelist');
       const blArea = modal.querySelector('#setting-blacklist');
       const wlEnable = modal.querySelector('#setting-enable-whitelist');
+      const strictWl = modal.querySelector('#setting-strict-whitelist');
       const charMode = modal.querySelector('#setting-charmode');
       const minMode = modal.querySelector('#setting-minimal-mode');
       const userMsg = modal.querySelector('#setting-show-user-messages');
@@ -710,6 +726,7 @@ import { buildFloorReport } from '../diag.js';
       const deskSync = modal.querySelector('#setting-enable-desktopsync');
 
       if (wlEnable) CONFIG.enableWhitelist = wlEnable.checked;
+      if (strictWl) CONFIG.strictWhitelist = strictWl.checked;
       if (charMode) CONFIG.charNameMode = charMode.value;
       if (minMode) CONFIG.minimalMode = minMode.checked;
       if (privacy) CONFIG.privacyMode = privacy.checked;
@@ -726,7 +743,8 @@ import { buildFloorReport } from '../diag.js';
 
       if (blArea) {
         const list = parseTags(blArea.value);
-        CONFIG.tagBlacklist = list.length > 0 ? list : [...DEFAULT_TAG_BLACKLIST];
+        // 用户清空黑名单也是一种明确选择：原样保存空数组，不再偷偷恢复默认项
+        CONFIG.tagBlacklist = list;
       }
 
       if (actions) CONFIG.filterActions = actions.checked;

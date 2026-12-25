@@ -55,6 +55,8 @@ function mountFloors(messages) {
   T.CONFIG.enableDesktopSync = true;
   T.CONFIG.showUserMessages = false;
   T.CONFIG.enableWhitelist = true;
+  // 本文件保留旧版“薄正文兜底”用例；严格白名单模式由 test_filter_engine 的专门用例覆盖
+  T.CONFIG.strictWhitelist = false;
   T.CONFIG.filterMode = 'pure';
   T.STATE.wsAuthenticated = true;
   T.STATE.wsClient = { readyState: 1, send: payload => frames.push(JSON.parse(payload)) };

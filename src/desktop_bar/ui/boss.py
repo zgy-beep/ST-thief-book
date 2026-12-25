@@ -251,5 +251,6 @@ class BossMixin:
         if not self.is_boss_key:
             # 退出伪装就从现在重新计空闲，否则刚按 Esc 又会被立刻判定成"没人"
             self._note_activity()
-        self.server.broadcast({'action': 'boss'})
+        self._boss_seq = getattr(self, '_boss_seq', 0) + 1
+        self.server.broadcast({'action': 'boss', 'state': bool(self.is_boss_key), 'seq': self._boss_seq})
         self._update_display()

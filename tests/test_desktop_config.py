@@ -183,7 +183,7 @@ def main():
     assert bar.is_boss_key is False, "未到时长不应伪装"
     bar = make_idle_bar(60, 60.0)
     bar._maybe_auto_disguise()
-    assert bar.is_boss_key is True and {'action': 'boss'} in bar.sent
+    assert bar.is_boss_key is True and any(m.get('action') == 'boss' and m.get('state') is True for m in bar.sent)
     bar = make_idle_bar(60, 9999)
     bar.is_boss_key = True
     bar._maybe_auto_disguise()
@@ -269,7 +269,7 @@ def main():
     bar._update_display = lambda: None
     bar._note_activity = lambda *a: None
     bar._apply_ws_message(json.dumps({'action': 'toggle_boss'}))
-    assert bar.is_boss_key is True and {'action': 'boss'} in sent
+    assert bar.is_boss_key is True and any(m.get('action') == 'boss' and m.get('state') is True for m in sent)
     bar._apply_ws_message(json.dumps({'action': 'toggle_boss'}))
     assert bar.is_boss_key is False, "再发一次应翻回来"
     bar._apply_ws_message(json.dumps({'action': 'toggle_boss', 'bossKey': True}))

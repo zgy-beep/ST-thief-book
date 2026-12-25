@@ -45,20 +45,64 @@ import { CONFIG } from '../state.js';
    */
   function decodeWithMarks(str) {
     const ltAt = new Set();
-    if (!str || typeof str !== 'string') return { text: '', ltAt };
+    const chars = [];
+    const phantom = [];
+    if (!str || typeof str !== 'string') return { text: '', ltAt, phantom };
     const re = new RegExp(TAG_ENTITY_RE.source, TAG_ENTITY_RE.flags);
-    let out = '';
     let last = 0;
     let hit;
+    const pushPlain = s => {
+      for (let i = 0; i < s.length; i++) {
+        chars.push(s[i]);
+        phantom.push(0);
+      }
+    };
     while ((hit = re.exec(str))) {
+      pushPlain(str.slice(last, hit.index));
       const decoded = decodeEntity(hit[0], hit[1]);
-      out += str.slice(last, hit.index);
-      if (decoded === '<') ltAt.add(out.length);
-      out += decoded;
+      if (decoded === '<') {
+        ltAt.add(chars.length);
+        chars.push('<');
+        phantom.push(1);
+      } else {
+        pushPlain(decoded);
+      }
       last = re.lastIndex;
     }
-    out += str.slice(last);
-    return { text: out, ltAt };
+    pushPlain(str.slice(last));
+    return { text: chars.join(''), ltAt, phantom };
+  }
+
+  // 按下标区间删除匹配片段，并同步裁剪 phantom 标记数组（保证转义标记不因删除而错位）。
+  function removeSpansByRegex(text, phantom, regexes) {
+    if (!regexes || !regexes.length || !text) return { text, phantom };
+    const spans = [];
+    for (const re of regexes) {
+      if (!re) continue;
+      re.lastIndex = 0;
+      let hit;
+      while ((hit = re.exec(text))) {
+        if (!hit[0].length) { re.lastIndex++; continue; }
+        spans.push([hit.index, re.lastIndex]);
+      }
+    }
+    if (!spans.length) return { text, phantom };
+    spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let out = '';
+    const marks = phantom ? [] : null;
+    let pos = 0;
+    const keep = (from, to) => {
+      if (to <= from) return;
+      out += text.slice(from, to);
+      if (marks) for (let i = from; i < to; i++) marks.push(phantom[i] || 0);
+    };
+    for (const [start, end] of spans) {
+      if (end <= pos) continue;
+      if (start > pos) keep(pos, start);
+      pos = Math.max(pos, end);
+    }
+    keep(pos, text.length);
+    return { text: out, phantom: marks || phantom };
   }
 
   function cleanHtmlAndStyles(html) {
@@ -191,81 +235,158 @@ import { CONFIG } from '../state.js';
    * 用 indexOf 式单遍扫描替代 `{0,100000}?` 的惰性量词：既没有长度上限，
    * 也不存在超长文本回溯爆炸。
    */
-  function stripBlacklistedBlocks(text, openRe, closeRe, ltAt) {
-    if (!openRe || !closeRe) return { text, end: text.length };
+  function tagEventName(raw) {
+    const m = /^[<\[]\s*\/?\s*([A-Za-z_][\w\-~:.]*)/.exec(raw || '');
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  // 兼容闭合映射：真实闭合名必须是开启名的同名前缀扩展（think ← /thinking、/think_nya、/think~）。
+  function closeMatchesOpen(openName, closeName) {
+    if (!openName || !closeName) return false;
+    return closeName.startsWith(openName);
+  }
+
+  function collectBlockEvents(text, openRe, closeRe) {
     const events = [];
     for (const [re, kind] of [[openRe, 'open'], [closeRe, 'close']]) {
+      if (!re) continue;
       re.lastIndex = 0;
       let hit;
-      while ((hit = re.exec(text))) events.push({ at: hit.index, stop: re.lastIndex, kind });
+      while ((hit = re.exec(text))) {
+        if (!hit[0].length) { re.lastIndex++; continue; }
+        events.push({ at: hit.index, stop: re.lastIndex, kind, name: tagEventName(hit[0]) });
+      }
     }
-    events.sort((a, b) => a.at - b.at);
+    events.sort((a, b) => a.at - b.at || a.stop - b.stop);
+    return events;
+  }
 
+  /**
+   * 黑名单遮罩扫描器（唯一可信的可见性边界）。
+   *
+   * 输出：
+   *   prefix —— 正常可见区（黑名单块整段删除，未闭合块截断到块起点）；
+   *   tail   —— "暂定尾部"：真实开启的黑名单块被同名转义闭合（&lt;/think&gt;）收掉后，
+   *             这里只保存遮罩后的文本，调用方仅允许通过显式白名单容器抽取正文，
+   *             纯文本一律丢弃（转义闭合常是思考内容里的格式示例，不能据此放出尾文）。
+   * 规则：
+   *   1. 转义开启在空栈/转义栈顶处可开块（双转义块仍可整段剥离）；真实块内的转义开启是引用，忽略。
+   *   2. 转义闭合：收转义块 → 正常闭合；收同名的真实块 → 结束可靠可见区，后续进暂定尾部；
+   *      其它名字的转义闭合是引用，忽略。
+   *   3. 真实闭合：从栈顶向下找最靠近的兼容开启块，连同其内层一起关闭；找不到时按旧行为关栈顶
+   *      （容忍卡片写歪的 </think> 收 <report_nya~>）；重复同名开启只闭到内层时按最后一次闭合收块。
+   *   4. 到文末仍未闭合的块一律截断，不再依据中途任何闭合释放隐藏内容。
+   */
+  function stripBlacklistedBlocks(text, openRe, closeRe, phantom) {
+    if (!openRe || !closeRe) return { text, end: text.length, prefix: text, tail: '' };
+    const isPhantom = i => (Array.isArray(phantom) ? !!phantom[i] : !!(phantom && phantom.has && phantom.has(i)));
+    const events = collectBlockEvents(text, openRe, closeRe);
+    const stack = [];
     let out = '';
     let last = 0;
-    // 每层块记 { phantom, start }。转义标签必须"成对"处理：
-    // 只认转义闭合，会让思考内容里成对的引用标签（&lt;prex&gt;…&lt;/prex&gt;）把真实块提前收掉，
-    // 深度被搅乱 → 截断点落进思考内容里 → 兜底把思考当正文（#767 现场）。
-    const stack = [];
-    let sawClose = false;
-    let lastCloseStop = -1;
+    let tailMode = false;
+    let tailLast = 0;
+    const tailParts = [];
+
+    const advance = end => {
+      const from = tailMode ? tailLast : last;
+      if (end <= from) return;
+      if (tailMode) {
+        tailParts.push(text.slice(from, end));
+        tailLast = end;
+      } else {
+        out += text.slice(from, end);
+        last = end;
+      }
+    };
+    const skipTo = stop => {
+      if (tailMode) tailLast = Math.max(tailLast, stop);
+      else last = Math.max(last, stop);
+    };
 
     for (const ev of events) {
-      const phantom = !!(ltAt && ltAt.has(ev.at));
-      const topPhantom = stack.length ? stack[stack.length - 1].phantom : false;
-
+      const evPhantom = isPhantom(ev.at);
       if (ev.kind === 'open') {
-        // 真实块里的转义开启 = 引用文字，不开块
-        if (phantom && stack.length && !topPhantom) continue;
-        if (!stack.length) {
-          sawClose = false;
-          lastCloseStop = -1;
-        }
-        stack.push({ phantom, start: ev.at });
+        const top = stack.length ? stack[stack.length - 1] : null;
+        if (evPhantom && top && !top.phantom) continue; // 真实块里的转义开启 = 格式示例
+        stack.push({ name: ev.name, phantom: evPhantom, start: ev.at });
         continue;
       }
 
       if (!stack.length) {
         // 游离闭合标签：前面的正文照常保留，标签本身丢掉
-        out += text.slice(last, ev.at);
-        last = ev.stop;
+        advance(ev.at);
+        skipTo(ev.stop);
         continue;
       }
 
-      if (phantom && !topPhantom) {
-        // 转义闭合收不动真实块：不参与结构，但记下"确实闭过"，
-        // 整层真没闭合时还能靠它收尾，不至于把后面正文全截掉
-        sawClose = true;
-        lastCloseStop = ev.stop;
+      const top = stack[stack.length - 1];
+      if (evPhantom) {
+        if (top.phantom) {
+          // 转义块被转义闭合关闭：正常结束
+          stack.pop();
+          if (!stack.length) {
+            advance(top.start);
+            skipTo(ev.stop);
+          }
+          continue;
+        }
+        if (closeMatchesOpen(top.name, ev.name)) {
+          // 同名转义闭合：可靠可见区到此为止，后续只能经白名单容器抽取
+          stack.pop();
+          if (!stack.length) {
+            advance(top.start);
+            skipTo(ev.stop);
+            tailMode = true;
+            tailLast = ev.stop;
+          }
+        }
+        // 其它名字的转义闭合 = 引用，忽略
         continue;
       }
 
-      const closing = stack.pop();
+      // 真实闭合
+      let idx = -1;
+      for (let i = stack.length - 1; i >= 0; i--) {
+        if (closeMatchesOpen(stack[i].name, ev.name)) { idx = i; break; }
+      }
+      if (idx < 0) idx = stack.length - 1;
+      const closing = stack[idx];
+      const repeated = idx > 0 && stack[idx - 1].name === closing.name;
+      stack.length = idx;
       if (!stack.length) {
-        out += text.slice(last, closing.start);
-        last = ev.stop;
-      } else {
-        sawClose = true;
-        lastCloseStop = ev.stop;
+        advance(closing.start);
+        skipTo(ev.stop);
+      } else if (repeated) {
+        // 同名块重复开启、只闭了内层：按最后一次闭合收块
+        advance(stack[0].start);
+        skipTo(ev.stop);
+        stack.length = 0;
       }
     }
 
-    const outerStart = stack.length ? stack[0].start : 0;
-    if (stack.length && sawClose) {
-      // 外层没闭、但中途确实闭过（重复开启所致）：按最后一次闭合收块
-      out += text.slice(last, outerStart);
-      out += text.slice(lastCloseStop);
-      return { text: out, end: out.length };
-    }
+    let hiddenFrom = null;
     if (stack.length) {
-      // 真的一个闭合都没有：原文保留，只报"可见前缀终点"，由调用方按 end 截断
-      out += text.slice(last, outerStart);
-      const end = out.length;
-      out += text.slice(outerStart);
-      return { text: out, end };
+      // 未闭合块：可靠可见区截断在块起点；但白名单容器若在块开始前就已打开、
+      // 且在块之后闭合，其位于块之前的正文仍可按"容器内遇到黑名单标签即截断"的旧语义提取。
+      hiddenFrom = stack[0].start;
+      advance(stack[0].start);
+    } else {
+      advance(text.length);
     }
-    out += text.slice(last);
-    return { text: out, end: out.length };
+    return { prefix: out, tail: tailParts.join(''), text: out, end: out.length, hiddenFrom };
+  }
+
+  function extractWhitelistFromText(text, rx) {
+    if (!text || !rx || !rx.wlXml) return '';
+    const matches = [...text.matchAll(rx.wlXml), ...text.matchAll(rx.wlBracket)];
+    if (!matches.length) return '';
+    matches.sort((a, b) => a.index - b.index);
+    return matches.map(match => {
+      const body = match[2];
+      const hidden = rx.blOpen ? rx.blOpen.exec(body) : null;
+      return body.slice(0, hidden?.index ?? body.length).trim();
+    }).filter(Boolean).join('\n');
   }
 
   function filterBlacklisted(content, forChoices = false) {
@@ -274,39 +395,60 @@ import { CONFIG } from '../state.js';
     // 解码实体（防止 &lt;tag&gt; 绕过黑名单），同时记下哪些 < 是转义来的
     const decoded = decodeWithMarks(source);
     let text = decoded.text;
+    let phantom = decoded.phantom;
 
     const rx = getFilterRegexes(forChoices);
 
     // 先删除冒号指令型单标签与自闭合标签（它们没有配对问题）
-    for (const re of rx.bl) {
-      text = text.replace(re, '');
-    }
+    const removed = removeSpansByRegex(text, phantom, rx.bl);
+    text = removed.text;
+    phantom = removed.phantom;
 
     // 再按开/闭标签逐层配对剥离成对块，避免块里嵌套的白名单容器被提取出来
-    const scanned = stripBlacklistedBlocks(text, rx.blockOpen, rx.blockClose, decoded.ltAt);
-    text = scanned.text;
+    const scanned = stripBlacklistedBlocks(text, rx.blockOpen, rx.blockClose, phantom);
+    let visible = scanned.prefix;
+    if (scanned.tail) {
+      // 暂定尾部只允许显式白名单容器通过；白名单关闭时整段丢弃
+      if (CONFIG.enableWhitelist && rx.wlXml) visible += extractWhitelistFromText(scanned.tail, rx);
+    }
+    if (scanned.hiddenFrom != null && CONFIG.enableWhitelist && rx.wlXml && visible) {
+      // 只考虑在可见前缀内就已经打开的白名单容器（容器起点必须在 end 之前）
+      const endPos = visible.length;
+      const combined = scanned.prefix + text.slice(scanned.hiddenFrom);
+      const spans = [...combined.matchAll(rx.wlXml), ...combined.matchAll(rx.wlBracket)]
+        .filter(match => match.index < endPos)
+        .sort((a, b) => a.index - b.index);
+      const parts = [];
+      for (const match of spans) {
+        const body = match[2];
+        const hidden = rx.blOpen ? rx.blOpen.exec(body) : null;
+        const part = body.slice(0, hidden?.index ?? body.length).trim();
+        if (part) parts.push(part);
+      }
+      if (parts.length) visible = parts.join('\n');
+    }
 
     // 剥离 Markdown 思考代码块 ```thought ... ```
-    text = text.replace(/```(?:thought|thinking|think|cot|reasoning)[\s\S]*?```/gi, '');
+    visible = visible.replace(/```(?:thought|thinking|think|cot|reasoning)[\s\S]*?```/gi, '');
 
-    return { text, end: Math.min(scanned.end, text.length), rx };
+    return { text: visible, end: visible.length, rx };
   }
 
   function processWhitelistAndBlacklist(content) {
-    const { text, end, rx } = filterBlacklisted(content);
+    const { text, rx } = filterBlacklisted(content);
     if (CONFIG.enableWhitelist && rx.wlXml) {
       const matches = [...text.matchAll(rx.wlXml), ...text.matchAll(rx.wlBracket)];
-      const visible = matches.filter(match => match.index < end);
-      if (visible.length > 0) {
-        visible.sort((a, b) => a.index - b.index);
-        return visible.map(match => {
-          const body = match[2];
-          const hidden = rx.blOpen ? rx.blOpen.exec(body) : null;
-          return body.slice(0, hidden?.index ?? body.length).trim();
-        }).filter(Boolean).join('\n');
-      }
+      if (matches.length > 0) return extractWhitelistFromText(text, rx);
     }
-    return text.slice(0, end);
+    return text;
+  }
+
+  // 诊断/严格白名单判定：遮罩后白名单容器是否命中（返回值基于纯遮罩，不受正则渲染影响）。
+  function whitelistMatches(rawText) {
+    if (!rawText || typeof rawText !== 'string' || !CONFIG.enableWhitelist) return false;
+    const { text, rx } = filterBlacklisted(rawText);
+    if (!rx.wlXml) return false;
+    return [...text.matchAll(rx.wlXml), ...text.matchAll(rx.wlBracket)].length > 0;
   }
 
   function extractReplyChoices(rawText) {
@@ -348,12 +490,13 @@ import { CONFIG } from '../state.js';
     if (!rawText || typeof rawText !== 'string') return '';
     const rx = getFilterRegexes();
     if (!rx.wlXml) return '';
-    const text = decodeWithMarks(stripHtmlNoise(rawText)).text;
+    // 只在黑名单遮罩后的可见区里找白名单容器：思考/面板等被遮掉的内容不能借兜底复活
+    const text = filterBlacklisted(rawText).text;
     const matches = [...text.matchAll(rx.wlXml), ...text.matchAll(rx.wlBracket)];
     if (!matches.length) return '';
     const picked = [];
     for (const match of matches) {
-      const inner = filterBlacklisted(match[2] || '').text;
+      const inner = match[2] || '';
       // 安全闸：容器里若还残留黑名单标签，说明剥离不干净，宁可不取也不能把黑名单内容放进摸鱼条
       if (hasBlacklistTag(inner)) continue;
       const cleaned = cleanHtmlAndStyles(inner);
@@ -460,8 +603,7 @@ import { CONFIG } from '../state.js';
    */
   function recoverVisibleText(rawText) {
     if (!rawText || typeof rawText !== 'string') return '';
-    const { text, end } = filterBlacklisted(rawText);
-    const visible = end < text.length ? text.slice(0, end) : text;
+    const visible = filterBlacklisted(rawText).text;
     if (!visible.trim()) return '';
     return cleanHtmlAndStyles(visible);
   }
@@ -475,8 +617,8 @@ import { CONFIG } from '../state.js';
     const trimmed = rawText.trim();
     if (!trimmed) return '';
     // 剥离后还有可见正文 = 不是"整层被吃掉"，不报标签（避免误导出"黑名单吃正文"的假象）
-    const { text, end } = filterBlacklisted(trimmed);
-    if (text.slice(0, end).trim()) return '';
+    const { text } = filterBlacklisted(trimmed);
+    if (text.trim()) return '';
     const rx = getFilterRegexes();
     const open = rx.blOpen ? rx.blOpen.exec(trimmed) : null;
     if (!open || open.index > 8) return '';
@@ -495,6 +637,7 @@ export {
   stripBlacklistedBlocks,
   filterBlacklisted,
   processWhitelistAndBlacklist,
+  whitelistMatches,
   extractReplyChoices,
   filterThinkingAndTags,
   recoverVisibleText,

@@ -6,7 +6,7 @@
 
 import { CONFIG, STATE } from './state.js';
 import { filterThinkingAndTags, extractReplyChoices, recoverVisibleText, findDominantBlacklistTag,
-         filterBlacklisted, bodiesFromClosedContainers, isThinkingTag } from './engine/filter.js';
+         filterBlacklisted, bodiesFromClosedContainers, isThinkingTag, whitelistMatches } from './engine/filter.js';
 import { splitIntoSentences } from './engine/sentences.js';
 import { flashStatusHint } from './host.js';
 import { syncToDesktop } from './bridge.js';
@@ -54,10 +54,24 @@ import { syncToDesktop } from './bridge.js';
   function floorText(rawText, id) {
     if (!rawText) return '';
     const strict = filterThinkingAndTags(rawText, id);
-    const thin = strict.trim().length < THIN_EXTRACTION_CHARS;
-    // 白名单命中且有实质正文 → 直接用它
-    if (strict.trim() && !thin) return strict;
     if (isLiveFloor(id)) return strict;
+    if (CONFIG.strictWhitelist !== false) {
+      // 严格白名单模式（默认）：
+      // 1) 白名单容器里有非空正文 → 这就是唯一结果，哪怕只有一两个字也不降级；
+      // 2) 白名单容器命中但为空（如 <content></content>）→ 尊重容器边界，不回退全文；
+      // 3) 完全没命中任何白名单容器 → 回退到遮罩后的可见正文（黑名单仍生效）。
+      if (strict.trim()) return strict;
+      if (CONFIG.enableWhitelist && whitelistMatches(rawText)) return '';
+      const recovered = recoverVisibleText(rawText);
+      if (recovered.trim()) {
+        console.warn(`[ST-Thief-Book] 第 #${id} 楼白名单未命中正文，已忽略白名单兜底显示（黑名单仍生效）`);
+        return recovered;
+      }
+      return strict;
+    }
+    const thin = strict.trim().length < THIN_EXTRACTION_CHARS;
+    // 旧行为：白名单命中且有实质正文 → 直接用它
+    if (strict.trim() && !thin) return strict;
     // 优先信"完整闭合的白名单容器"：它是用户显式声明的正文位置，
     // 比一个可能落进思考内容里的截断点可靠（#767 就是靠截断点把思考当正文放出来了）
     const containers = bodiesFromClosedContainers(rawText);

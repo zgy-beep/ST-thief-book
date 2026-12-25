@@ -246,11 +246,73 @@ class InputMixin:
         ghost = getattr(self, '_boss_reply_ghost', '')
         if self.is_boss_key and (text in BOSS_PLACEHOLDERS or (ghost and text == ghost.strip())):
             return
-        if text:
-            if self.server.broadcast({'action': 'reply', 'text': text}):
-                self.entry_reply.delete(0, tk.END)
-                # 发完把输入框交还给伪装文案（歌词），别空着一个格子
-                self._boss_reply_user = False
-            else:
-                self.flash_hint("酒馆桥接未连接，草稿已保留")
+        if not text:
+            return "break"
+        pending = getattr(self, '_pending_reply', None)
+        if isinstance(pending, dict) and pending.get('text') == text:
+            status = pending.get('status')
+            if status in ('sent', 'unknown'):
+                # 重复点按/回车：复用同一个 requestId 与目标，由网页端幂等去重
+                self._resend_pending_reply()
+                return "break"
+            if status == 'accepted':
+                self.flash_hint("已受理，等待酒馆写入完成…")
+                return "break"
+        target = getattr(self, '_bound_client_id', None)
+        if not target:
+            self.flash_hint("酒馆标签页尚未就绪，草稿已保留")
+            return "break"
+        chat_id = getattr(self, '_bound_chat_id', None)
+        request_id = 'r-' + secrets.token_hex(8)
+        payload = {'action': 'reply', 'text': text, 'requestId': request_id, 'target': target}
+        if chat_id:
+            payload['chatId'] = chat_id
+        pending = {
+            'requestId': request_id, 'text': text, 'target': target, 'chatId': chat_id,
+            'status': 'sent', 'createdAt': time.time(),
+        }
+        self._pending_reply = pending
+        persist = getattr(self, '_persist_pending_reply', None)
+        if callable(persist):
+            persist(pending)
+        if self.server.broadcast(payload):
+            self.flash_hint("已发送，等待酒馆接收确认…")
+            arm = getattr(self, '_arm_pending_reply_timeout', None)
+            if callable(arm):
+                arm(request_id)
+        else:
+            pending['status'] = 'unknown'
+            if callable(persist):
+                persist(pending)
+            self.flash_hint("酒馆桥接未连接，草稿已保留")
         return "break"
+
+    def _resend_pending_reply(self):
+        pending = getattr(self, '_pending_reply', None)
+        if not isinstance(pending, dict):
+            return
+        try:
+            current = self.entry_reply.get().strip()
+        except Exception:
+            return
+        if current != pending.get('text'):
+            return
+        target = getattr(self, '_bound_client_id', None)
+        if not target or target != pending.get('target'):
+            self.flash_hint("酒馆标签页已变化，草稿已保留，请确认后重新发送")
+            return
+        payload = {'action': 'reply', 'text': pending['text'], 'requestId': pending['requestId'],
+                   'target': pending['target']}
+        if pending.get('chatId'):
+            payload['chatId'] = pending['chatId']
+        if self.server.broadcast(payload):
+            pending['status'] = 'sent'
+            persist = getattr(self, '_persist_pending_reply', None)
+            if callable(persist):
+                persist(pending)
+            self.flash_hint("已重发，等待酒馆接收确认…")
+            arm = getattr(self, '_arm_pending_reply_timeout', None)
+            if callable(arm):
+                arm(pending['requestId'])
+        else:
+            self.flash_hint("酒馆桥接未连接，草稿已保留")

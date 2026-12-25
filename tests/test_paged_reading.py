@@ -414,12 +414,22 @@ def main():
     assert bar._reading_shortcut(body, bar.action_next) == 'break'
     assert actions == ['page']
     bar.flash_hint = actions.append
+    bar._bound_client_id = 'client-test'
+    bar._bound_chat_id = 'chat-test'
     bar.server = SimpleNamespace(broadcast=lambda event: False)
     assert bar._submit_reply() == 'break'
     assert draft and '草稿已保留' in actions[-1]
     bar.server.broadcast = broadcast
     bar._submit_reply()
-    assert not draft and events.pop() == {'action': 'reply', 'text': '编辑中的回复'}
+    frame = events.pop()
+    assert frame['action'] == 'reply' and frame['text'] == '编辑中的回复'
+    assert frame['target'] == 'client-test' and frame['requestId']
+    # 只入队不代表写入：草稿必须保留到 committed 回执。
+    assert draft
+    bar._apply_ws_message(json.dumps({'action': 'reply_result', 'requestId': frame['requestId'],
+                                      'status': 'committed'}),
+                          {'role': 'browser', 'clientId': 'client-test'})
+    assert not draft
     passed += 1
     print("[PASS] 回复编辑不触发翻页，桥接断开时保留草稿")
 
