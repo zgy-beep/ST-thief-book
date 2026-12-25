@@ -446,6 +446,10 @@ class ConfigMixin:
                 # 待确认草稿保留；未写入前不自动重发，重连后可继续核对
         except Exception as e:
             print(f"[Client Event Error]: {e}", flush=True)
+        finally:
+            refresh = getattr(self, '_refresh_reply_control', None)
+            if callable(refresh):
+                refresh()
 
     def _send_boss_state(self):
         try:
@@ -641,6 +645,9 @@ class ConfigMixin:
             return
         if status == 'committed':
             self._cancel_pending_reply_job()
+            # 伪装中的占位不等于草稿；只清除与已提交事务完全一致的隐藏草稿。
+            if getattr(self, 'is_boss_key', False) and getattr(self, '_boss_reply_draft', '').strip() == p.get('text'):
+                self._boss_reply_draft = ''
             try:
                 current = self.entry_reply.get().strip()
             except Exception:

@@ -148,13 +148,14 @@ class LayoutMixin:
 
         self.btn_send = tk.Label(
             self.row2, text="发送", font=self.font_main,
-            bg='#0e639c', fg='#ffffff', cursor="hand2", padx=8, pady=1
+            bg='#0e639c', fg='#ffffff', cursor="hand2", padx=8, pady=1, width=8
         )
-        self.btn_send.pack(side=tk.RIGHT, padx=(0, 8))
+        self.btn_send.pack(side=tk.RIGHT, before=self.entry_reply, padx=(0, 8))
         self.btn_send.bind("<Button-1>", lambda e: self._submit_reply())
 
         # 初始化布局与极简模式
         self._apply_layout_and_mode()
+        self._refresh_reply_control()
 
     def _set_boss_chrome_extra(self, disguised):
         """楼层导航（▲ #12 ▾）和 ⋮ 菜单按钮都是阅读态的东西，伪装时必须藏掉——
@@ -228,7 +229,7 @@ class LayoutMixin:
                 self.entry_reply.pack_forget()
                 self.entry_reply.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6), pady=4)
                 self.btn_send.pack_forget()
-                self.btn_send.pack(side=tk.RIGHT, padx=(0, 8))
+                self.btn_send.pack(side=tk.RIGHT, before=self.entry_reply, padx=(0, 8))
                 self.height = 68
 
         self._update_geometry_and_wrap()
@@ -716,6 +717,9 @@ class LayoutMixin:
         self._dock_pos = (x, y)
         tx, ty = self._hide_target(self._dock_edge, x, y, self.width, self.height, self._monitor_rect())
         self._hidden = True
+        dismiss = getattr(self, '_dismiss_hint', None)
+        if callable(dismiss):
+            dismiss()
         self._slide_to(tx, ty)
 
     def _auto_hide_reveal(self):
@@ -833,8 +837,14 @@ class LayoutMixin:
     def _update_display(self):
         # 老板键进出在此统一收口（本地切换与 WS 同步都会走到）：进入存草稿，退出恢复
         was_boss = getattr(self, '_displayed_boss_key', False)
+        refresh = getattr(self, '_refresh_reply_control', None)
+        if callable(refresh):
+            refresh()
         if self.is_boss_key != was_boss:
             if self.is_boss_key:
+                dismiss = getattr(self, '_dismiss_hint', None)
+                if callable(dismiss):
+                    dismiss()
                 current = self.entry_reply.get()
                 ghost = getattr(self, '_boss_reply_ghost', '')
                 # 输入框里只剩占位/歌词时不算草稿，否则退出伪装会把这行假文案当成用户输入

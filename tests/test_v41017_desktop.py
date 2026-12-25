@@ -442,6 +442,10 @@ def test_select_client_binding(r):
         bar.server.frames.clear()  # 绑定事件触发的 boss_state 声明不算写入
         bar.entry_reply.v = '切到B后发送' + str(r)
         bar._submit_reply()
+        assert not bar.server.frames and bar.entry_reply.v == '切到B后发送' + str(r)
+        # 新标签页首个 chatId 快照到达后才允许写入。
+        bar._bound_chat_id = 'character:chat-B/chat-B'
+        bar._submit_reply()
         frame = bar.server.frames[-1]
         assert frame['action'] == 'reply' and frame['target'] == 'tab-B-' + str(r) and frame['requestId']
         # 旧连接 A 迟到消息不再转发给桌面（on_msg 未提供，只验证 server 不转发；这里通过事件计数断言 active 已变）

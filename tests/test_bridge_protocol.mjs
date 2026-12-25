@@ -20,7 +20,7 @@ const msgs = [];
 const events = [];
 const port = await new Promise((resolve, reject) => {
   rl.on('line', line => {
-    if (line.startsWith('PORT ')) resolve(Number(line.slice(5)));
+    if (/PORT (\d+)/.test(line)) resolve(Number(line.match(/PORT (\d+)/)[1]));
     else if (line.startsWith('MSG ')) msgs.push(JSON.parse(line.slice(4)));
     else if (line.startsWith('EVENT ')) events.push(JSON.parse(line.slice(6)));
     else if (line.startsWith('ERR ')) console.error('SERVER ERR', line);
@@ -37,7 +37,7 @@ function build(name, sessionId) {
   const sandbox = {
     console: { log() {}, warn() {}, error() {}, info() {} },
     window: { addEventListener() {} },
-    localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)) },
+    localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: k => storage.delete(k), key: i => [...storage.keys()][i] ?? null, get length() { return storage.size } },
     sessionStorage: { getItem: k => sess.get(k) ?? null, setItem: (k, v) => sess.set(k, String(v)) },
     setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
     getChatMessages: id => messages[id] ? [messages[id]] : [],
@@ -70,6 +70,7 @@ function boot(name) {
   return v;
 }
 const A = boot('chat-A');
+await until(() => A.t.STATE.wsAuthenticated && A.t.STATE.wsBridgeActive, 'first active');
 const B = boot('chat-B');
 await until(() => A.t.STATE.wsAuthenticated && B.t.STATE.wsAuthenticated, 'auth');
 await until(() => A.t.STATE.wsBridgeActive && !B.t.STATE.wsBridgeActive, 'active/observer');

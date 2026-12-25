@@ -20,13 +20,96 @@ import time
 import tkinter as tk
 from html import unescape
 from tkinter import font as tkfont
-from tkinter import simpledialog
+from tkinter import simpledialog, messagebox
 from urllib.parse import urlparse
 from ..ws_server import BRIDGE_PROTOCOL_VERSION
 from ..themes import BOSS_PLACEHOLDERS
+from ..paths import mark_pending_completed
 
 
 class InputMixin:
+
+    def _reply_control_state(self):
+        """紧凑发送栏的状态；不依赖短暂提示，也不暴露聊天内容。"""
+        pending = getattr(self, '_pending_reply', None)
+        if getattr(self, 'is_boss_key', False):
+            return 'disguise', '发送', '伪装中'
+        if not getattr(self, '_bound_client_id', None):
+            return 'offline', '未连接', '酒馆未连接，草稿不会发送'
+        if getattr(self, '_bound_client_protocol', 0) != BRIDGE_PROTOCOL_VERSION:
+            return 'upgrade', '需升级', '桥接协议不同，只读模式；请同时更新网页脚本和桌面端'
+        if isinstance(pending, dict):
+            phase = pending.get('status')
+            if phase == 'unknown':
+                return 'unknown', '待确认', '上一条结果未知；可核对酒馆记录或重试原请求'
+            if phase == 'accepted':
+                return 'accepted', '已受理', '酒馆已受理，等待写入确认'
+            if phase == 'sent':
+                return 'sent', '发送中', '等待酒馆回执'
+        if not getattr(self, '_bound_chat_id', None):
+            return 'sync', '同步中', '已连接，正在等待酒馆当前会话'
+        if getattr(self, 'is_generating', False):
+            return 'busy', '生成中', '酒馆正在生成，请稍候'
+        return 'ready', '发送', '桥接已连接，可以发送'
+
+    def _refresh_reply_control(self):
+        button = getattr(self, 'btn_send', None)
+        if button is None:
+            return
+        state, label, detail = self._reply_control_state()
+        colors = {'ready': ('#0e639c', '#ffffff'), 'unknown': ('#59451f', '#f2d28a'),
+                  'sent': ('#343a40', '#c8d5df'), 'accepted': ('#31453e', '#a4ddce'),
+                  'busy': ('#343a40', '#dcdcaa'), 'sync': ('#343a40', '#c8d5df'), 'offline': ('#303030', '#b0b0b0'),
+                  'upgrade': ('#503b2a', '#e8bc8a'), 'disguise': ('#303030', '#cccccc')}
+        bg, fg = colors[state]
+        key = (state, label, bg, fg)
+        if key != getattr(self, '_reply_control_key', None):
+            button.configure(text=label, bg=bg, fg=fg, cursor='hand2')
+            self._reply_control_key = key
+
+    def _add_reply_status_menu(self, menu):
+        if getattr(self, 'is_boss_key', False):
+            return
+        _, _, detail = self._reply_control_state()
+        menu.add_command(label=detail, state='disabled')
+        p = getattr(self, '_pending_reply', None)
+        if isinstance(p, dict) and p.get('status') == 'unknown':
+            menu.add_command(label='复制待确认原文', command=self._copy_pending_reply)
+            menu.add_command(label='已在酒馆确认写入…', command=self._confirm_pending_written)
+        menu.add_separator()
+
+    def _copy_pending_reply(self):
+        p = getattr(self, '_pending_reply', None)
+        if getattr(self, 'is_boss_key', False) or not isinstance(p, dict):
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(p.get('text', ''))
+        self.flash_hint('已复制待确认原文，当前草稿未改变')
+
+    def _confirm_pending_written(self):
+        """仅关闭用户亲自核对的未知事务，不补写、不触发生成。"""
+        p = getattr(self, '_pending_reply', None)
+        if getattr(self, 'is_boss_key', False) or not isinstance(p, dict) or p.get('status') != 'unknown':
+            return
+        rid = p.get('requestId')
+        if not messagebox.askyesno('确认上一条已写入',
+                '请先在酒馆原聊天中核对：上一条消息确实已经写入。\n'
+                '确认后只关闭本地待确认记录，不会重新发送，也不会触发生成。',
+                default='no', parent=self.root):
+            return
+        # 对话框打开期间可能收到迟到回执或切换目标，不处理不同事务。
+        current = getattr(self, '_pending_reply', None)
+        if current is not p or current.get('requestId') != rid or current.get('status') != 'unknown' or self.is_boss_key:
+            return
+        if not mark_pending_completed(os.path.dirname(self._pending_reply_file()), p, 'user_confirmed'):
+            self.flash_hint('未能保存确认记录，待确认草稿已保留')
+            return
+        self._cancel_pending_reply_job()
+        self._remove_pending_reply_file(p, 'user_confirmed')
+        self._pending_reply = None
+        if self.entry_reply.get().strip() == p.get('text'):
+            self.entry_reply.delete(0, tk.END)
+        self.flash_hint('上一条已确认；可以继续输入')
 
     def _watch_reply_ime(self):
         if sys.platform != 'win32':
@@ -119,6 +202,7 @@ class InputMixin:
 
     def _popup_reply_menu(self, event):
         menu = tk.Menu(self.entry_reply, tearoff=False)
+        self._add_reply_status_menu(menu)
         for label, virtual_event in (("剪切", "<<Cut>>"), ("复制", "<<Copy>>"), ("粘贴", "<<Paste>>")):
             menu.add_command(label=label, command=lambda name=virtual_event: self.entry_reply.event_generate(name))
         symbols = tk.Menu(menu, tearoff=False)
@@ -242,6 +326,7 @@ class InputMixin:
 
     def _submit_reply(self, event=None):
         if self.is_generating:
+            self.flash_hint("酒馆正在生成，草稿已保留")
             return "break"
         text = self.entry_reply.get().strip()
         ghost = getattr(self, '_boss_reply_ghost', '')
@@ -251,6 +336,9 @@ class InputMixin:
             return "break"
         # 生产环境 __init__ 会显式置 0；测试桩未提供该属性时按未绑定处理（只读）。
         proto = getattr(self, '_bound_client_protocol', 0)
+        if not getattr(self, '_bound_client_id', None):
+            self.flash_hint("酒馆未连接，草稿已保留")
+            return "break"
         if proto != BRIDGE_PROTOCOL_VERSION:
             # 混版保护：协议不一致时没有可靠的事务/幂等语义，桌面端只读同步，绝不发送写操作。
             self.flash_hint("桌面端或酒馆脚本协议版本不一致，已停用回复发送；草稿已保留，请同时升级双端后重试")
@@ -280,6 +368,9 @@ class InputMixin:
             self.flash_hint("酒馆标签页尚未就绪，草稿已保留")
             return "break"
         chat_id = getattr(self, '_bound_chat_id', None)
+        if not chat_id:
+            self.flash_hint("正在等待酒馆当前会话同步，草稿已保留")
+            return "break"
         request_id = 'r-' + secrets.token_hex(8)
         payload = {'action': 'reply', 'text': text, 'requestId': request_id, 'target': target}
         if chat_id:

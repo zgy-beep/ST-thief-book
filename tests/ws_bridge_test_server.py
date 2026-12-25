@@ -1,5 +1,5 @@
 import os, sys, json, time
-import threading
+import threading, socket
 ROOT = os.environ.get('ST_THIEF_REPO', os.getcwd())
 sys.path.insert(0, os.path.join(ROOT, 'src'))
 from desktop_bar.ws_server import SimpleWebSocketServer
@@ -15,6 +15,9 @@ try:
 except Exception:
     pass
 
+# stdout 只承载面向 Node 的协议行，服务端调试输出走 stderr，避免并发打印拼接。
+_PROTOCOL_STDOUT = sys.stdout
+sys.stdout = sys.stderr
 _PRINT_LOCK = threading.Lock()
 
 
@@ -22,8 +25,8 @@ def emit(line):
     # 多个线程（连接线程的 on_msg / select 循环）共享 stdout，必须整行原子输出。
     with _PRINT_LOCK:
         try:
-            sys.stdout.write(str(line) + '\n')
-            sys.stdout.flush()
+            _PROTOCOL_STDOUT.write(str(line) + '\n')
+            _PROTOCOL_STDOUT.flush()
         except Exception:
             pass
 
@@ -43,7 +46,7 @@ s.start()
 for _ in range(300):
     try:
         p = s.server_sock.getsockname()[1]
-        if p:
+        if p and s.server_sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
             break
     except Exception:
         pass

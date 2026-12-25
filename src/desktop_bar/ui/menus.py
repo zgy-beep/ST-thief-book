@@ -144,6 +144,9 @@ class MenuMixin:
         self.context_menu.add_separator()
 
         # 2. 阅读与生成控制 (文字清爽简明，快捷键右对齐)
+        add_status = getattr(self, '_add_reply_status_menu', None)
+        if callable(add_status):
+            add_status(self.context_menu)
         self.context_menu.add_command(label="上一句", accelerator="←", command=self._cmd(self.action_prev))
         self.context_menu.add_command(label="下一句", accelerator="→", command=self._cmd(self.action_next))
         label = "重试生成" if self._can_retry_generation else "重新生成"
@@ -1113,20 +1116,40 @@ class MenuMixin:
         top.geometry(f"+{x}+{y}")
         top.after(2500, top.destroy)
 
+    def _dismiss_hint(self):
+        previous = getattr(self, '_hint_window', None)
+        self._hint_window = None
+        if previous is not None:
+            try:
+                previous.destroy()
+            except Exception:
+                pass
+
     def flash_hint(self, text, ms=2400):
-        """条上方弹一个无边框小提示，几秒后自动消失。"""
+        """单个非抢焦点提示；伪装和贴边收起时不泄露阅读状态。"""
+        refresh = getattr(self, '_refresh_reply_control', None)
+        if callable(refresh):
+            refresh()
+        self._dismiss_hint()
+        if getattr(self, 'is_boss_key', False) or getattr(self, '_hidden', False):
+            return None
         try:
             top = tk.Toplevel(self.root)
+            self._hint_window = top
             top.overrideredirect(True)
             top.wm_attributes("-topmost", True)
             top.configure(bg="#252526")
             tk.Label(top, text=text, fg="#cccccc", bg="#252526",
-                     font=self.font_main, padx=12, pady=6).pack()
+                     font=self.font_main, padx=12, pady=6,
+                     wraplength=420, justify='left').pack()
             top.update_idletasks()
             x = self.root.winfo_x() + max(0, (self.width - top.winfo_reqwidth()) // 2)
             y = max(0, self.root.winfo_y() - top.winfo_reqheight() - 8)
             top.geometry(f"+{x}+{y}")
-            top.after(ms, top.destroy)
+            def expire():
+                if getattr(self, '_hint_window', None) is top:
+                    self._dismiss_hint()
+            top.after(ms, expire)
             return top
         except Exception:
             return None
