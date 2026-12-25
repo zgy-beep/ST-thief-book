@@ -1,14 +1,25 @@
+# Python
 __pycache__/
 *.py[cod]
 *.class
+
+# 编辑器
 .vscode/
 .idea/
+.workbuddy/
+
+# 运行时数据（配置 / 密钥 / 阅读位置 / pid / 日志）
+data/
 *.log
 *.tmp
 thief_bar.pid
 thief_bar_bridge.token
 thief_bar_position.json
 thief_bar_window_position.json
-
-楼层示例.txt
 thief_bar_config.json
+
+# 构建产物（源码在 src/web，st-thief-book.json 是分发包，保留跟踪）
+dist/
+
+# 杂项
+楼层示例.txt

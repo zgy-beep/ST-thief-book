@@ -1,0 +1,50 @@
+// 统一验证入口: node tests/run_all.mjs
+// 顺序：构建 → 语法检查 → JS 单测 → Python 单测（任一失败则退出码 1）
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const node = process.execPath;
+
+// 托盘助手/桌面端依赖 tkinter；优先挑一个带 tkinter 的解释器（py -3 通常指向系统 Python）。
+function detectPython() {
+  if (process.env.PYTHON) return process.env.PYTHON;
+  for (const candidate of ['py -3', 'python']) {
+    const probe = spawnSync(`${candidate} -c "import tkinter"`, { cwd: ROOT, shell: true, stdio: 'ignore' });
+    if (probe.status === 0) return candidate;
+  }
+  return 'python';
+}
+
+const python = detectPython();
+const pyEnv = { PYTHONIOENCODING: 'utf-8', ST_THIEF_OFFLINE: '1' };
+const steps = [
+  ['构建 Web 单文件', `"${node}" scripts/build.mjs`, {}],
+  ['JS 语法检查', `"${node}" --check dist/st-thief-book.js`, {}],
+  ['Python 语法检查', `${python} -m compileall -q src/desktop_bar`, pyEnv],
+  ['过滤引擎单测', `"${node}" tests/test_filter_engine.mjs`, {}],
+  ['楼层可读性单测', `"${node}" tests/test_floor_resync.mjs`, {}],
+  ['桌面配置/密钥单测', `${python} tests/test_desktop_config.py`, pyEnv],
+  ['分屏阅读单测', `${python} tests/test_paged_reading.py`, pyEnv],
+  ['live 功能模块单测', `${python} tests/test_live_features.py`, pyEnv],
+  ['WS 认证实测', `${python} tests/test_ws_auth.py`, pyEnv],
+];
+
+const failed = [];
+for (const [name, command, env] of steps) {
+  console.log(`\n=== ${name} ===`);
+  const r = spawnSync(command, {
+    cwd: ROOT,
+    stdio: 'inherit',
+    env: { ...process.env, ...env },
+    shell: true,
+  });
+  if (r.error || r.status !== 0) failed.push(name);
+}
+
+if (failed.length) {
+  console.error(`\n失败 ${failed.length}/${steps.length}: ${failed.join('、')}`);
+  process.exit(1);
+}
+console.log(`\n全部 ${steps.length} 项检查通过（Python: ${python}）`);

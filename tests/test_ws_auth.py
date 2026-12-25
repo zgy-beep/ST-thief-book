@@ -10,8 +10,8 @@ import sys
 import tempfile
 import time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from thief_desktop_bar import SimpleWebSocketServer
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
+from desktop_bar.ws_server import SimpleWebSocketServer
 
 PORT = 18999
 TOKEN = 'test-token-abc123'
@@ -163,7 +163,7 @@ def main():
     print("[PASS] 超长握手断开")
 
     # 7. 全局老板键通道：托盘助手的 WS 客户端（掩码帧 + hello + toggle_boss + 等回执）
-    import bar_hotkey_helper as bh
+    from desktop_bar import hotkey as bh
     with tempfile.TemporaryDirectory() as td:
         with open(os.path.join(td, 'thief_bar_bridge.token'), 'w', encoding='utf-8') as f:
             f.write(TOKEN)

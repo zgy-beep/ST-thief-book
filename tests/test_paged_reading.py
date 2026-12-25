@@ -6,8 +6,8 @@ import os
 import sys
 from types import SimpleNamespace
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from thief_desktop_bar import ThiefDesktopBar
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src'))
+from desktop_bar.bar import ThiefDesktopBar
 
 
 class FakeFont:

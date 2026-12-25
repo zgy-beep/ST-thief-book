@@ -49,5 +49,35 @@
   "autoReadSec": 0,
   "autoHide": false,
   "autoBossSec": 0,
-  "bossStyle": "vscode-ts"
+  "bossStyle": "vscode-ts",
+  "clockCity": {
+    "name": "北京",
+    "lat": 39.9042,
+    "lon": 116.4074,
+    "code": "101010100"
+  },
+  "sysmonItems": [
+    "cpu",
+    "mem",
+    "gpu",
+    "proc",
+    "net"
+  ],
+  "playerFolder": "",
+  "playerIndex": 0,
+  "playerSource": "system",
+  "lyricEnabled": true,
+  "lyricOffset": 0.0,
+  "playerHotkeys": {
+    "qqmusic.exe": {
+      "toggle": "",
+      "prev": "",
+      "next": ""
+    },
+    "sodamusic.exe": {
+      "toggle": "",
+      "prev": "",
+      "next": ""
+    }
+  }
 }

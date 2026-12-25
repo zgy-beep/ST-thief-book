@@ -1,11 +1,11 @@
 // 过滤引擎单元测试：在 vm 中运行整个 IIFE（setTimeout 打桩使 init 不触发），
 // 仅在 IIFE 收尾前注入测试导出钩子，源码本身不做任何修改。
-// 运行: node test_filter_engine.mjs
+// 运行: node tests/test_filter_engine.mjs（需先 node scripts/build.mjs）
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert';
 
-const src = readFileSync(new URL('./st-thief-book.js', import.meta.url), 'utf8');
+const src = readFileSync(new URL('../dist/st-thief-book.js', import.meta.url), 'utf8');
 const idx = src.lastIndexOf('})();');
 assert.ok(idx > 0, 'IIFE 收尾未找到');
 const hook = `window.__tbTest = {
@@ -455,6 +455,89 @@ test('生成失败后重试沿用已发送消息，恢复成功后清除重试�
   assert.strictEqual(chat[1].message, '中文标点，保留！');
   assert.strictEqual(frames.at(-1).generationStatus, 'complete');
   assert.strictEqual(frames.at(-1).canRetryGeneration, false);
+});
+
+// 真实卡片回归：模型经常把块写"歪"——开启名和闭合名对不上、残留游离闭合标签、
+// 推理块超长。以前用 \1 回引要求同名闭合 + {0,100000} 上限，这几种都会漏配，
+// 然后落到"未闭合一路截断"，把后面的正文（<maintext>）一起吃掉。
+test('开启名与闭合名不一致时也能整块剥离，正文保留', () => {
+  T.CONFIG.tagBlacklist = ['think', 'think_nya', 'report_nya~'];
+  assert.strictEqual(P('<think_nya>秘密推理</think><maintext>真正的正文。</maintext>'), '<maintext>真正的正文。</maintext>');
+  assert.strictEqual(P('<report_nya~>喵喵推理</think>正文。'), '正文。');
+});
+
+test('开启/闭合标签只差后缀时也能配对（think → /thinking）', () => {
+  T.CONFIG.tagBlacklist = ['think'];
+  assert.strictEqual(P('<think>秘密推理</thinking>正文戊。'), '正文戊。');
+  assert.strictEqual(P('<think>秘密推理</think~>正文己。'), '正文己。');
+});
+
+test('重复开启只闭一次（深度回不到 0）时按最后一次闭合收块，正文保留', () => {
+  T.CONFIG.tagBlacklist = ['think'];
+  const open = '<think>', close = '</think>';
+  assert.strictEqual(P(open + '甲' + open + '乙' + close + '<maintext>正文庚。</maintext>'), '<maintext>正文庚。</maintext>');
+  assert.strictEqual(P('前段正文。' + open + '推理' + close + '<maintext>正文辛。</maintext>'), '前段正文。<maintext>正文辛。</maintext>');
+  T.CONFIG.tagBlacklist = ['think', 'status'];
+  assert.strictEqual(P('前' + open + '推理' + '<status>' + '内' + '</status>' + close + '后'), '前后');
+});
+
+test('真正的嵌套块整块删除，内层内容不漏', () => {
+  T.CONFIG.tagBlacklist = ['think', 'status'];
+  assert.strictEqual(P('a<think>b<status>c</status>d</think>e'), 'ae');
+});
+
+test('游离闭合标签被丢弃，但不吃掉它前面的正文', () => {
+  T.CONFIG.tagBlacklist = ['think'];
+  assert.strictEqual(P('前半段正文。</think>后半段正文。'), '前半段正文。后半段正文。');
+});
+
+test('超长推理块（>100k）不会被长度上限漏掉', () => {
+  T.CONFIG.tagBlacklist = ['think'];
+  const huge = '推'.repeat(120000);
+  assert.strictEqual(P('<think>' + huge + '</think>正文还在。'), '正文还在。');
+});
+
+test('未闭合块仍然一路截断，黑名单绝不泄漏', () => {
+  T.CONFIG.tagBlacklist = ['think'];
+  assert.strictEqual(P('<think>只有推理，正文第一段。'), '');
+});
+
+// 用户现场（2026-12-14 第 #767 楼）：思考内容里引用了转义标签
+// 解码后 &lt;options&gt;、&lt;summary&gt; 会变成真的开启标签，把嵌套深度抬高、闭合只降一层，
+// 结果整层被判"未闭合"→ 正文连带截断，摸鱼条只剩"只有思考/推理内容"。
+test('思考内容里引用的转义标签不会把后面的正文一起吃掉', () => {
+  T.CONFIG.tagBlacklist = ['think', 'options', 'summary', 'comment', 'so_seq', 'prex'];
+  T.CONFIG.tagWhitelist = ['content'];
+  T.CONFIG.enableWhitelist = true;
+  const raw = '<think>推理喵：格式要求是 <&lt;options&gt; <&lt;summary&gt; <&lt;comment&gt; <&lt;so_seq&gt; 喵' + '</think>'
+    + '<content&gt;正文壬。</content&gt;';
+  assert.strictEqual(P(raw), '正文壬。');
+  assert.strictEqual(T.filterThinkingAndTags(raw, 0), '正文壬。');
+});
+
+// 现场（#755–#767）：开启标签是真的，闭合标签却是转义写法，块永远闭不上 → 正文被整段截断。
+test('真实开启 + 转义闭合也能正常收块', () => {
+  T.CONFIG.tagBlacklist = ['think', 'prex'];
+  T.CONFIG.tagWhitelist = ['content'];
+  T.CONFIG.enableWhitelist = true;
+  assert.strictEqual(P('<think>推理&lt;/think&gt;<content>正文子。</content>'), '正文子。');
+  assert.strictEqual(P('<prex>面板&lt;/prex&gt;<content>正文丑。</content>'), '正文丑。');
+  T.CONFIG.tagBlacklist = ['think'];
+  assert.strictEqual(
+    P('<think>推理提到 &lt;options&gt; 和 &lt;summary&gt; 喵&lt;/think&gt;<content>正文寅。</content>'),
+    '正文寅。',
+    '引用开启不能开块，转义闭合仍要能收块'
+  );
+});
+
+// 现场（#767）：卡片把收尾标记写成 <!--' + C('think') + '-->，
+// 旧的 <!--…--> 整段删除会把闭合标签一起吃掉，思考块永远闭不上，正文被整段截断。
+test('被 HTML 注释包住的闭合标签仍然算数', () => {
+  T.CONFIG.tagBlacklist = ['think'];
+  T.CONFIG.tagWhitelist = ['content'];
+  T.CONFIG.enableWhitelist = true;
+  assert.strictEqual(P('<think>推理' + '<!--' + '</think>' + '--' + '>' + '<content>正文卯。</content>'), '正文卯。');
+  assert.strictEqual(P('<content>正文辰。</content>' + '<!-- 状态栏 --' + '>'), '正文辰。', '纯注释噪声仍然清理');
 });
 
 for (const [name, fn] of tests) {

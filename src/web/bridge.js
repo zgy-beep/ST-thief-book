@@ -1,0 +1,239 @@
+/**
+ * 本地桌面端 WebSocket 客户端与同步协议。
+ *
+ * 由 src/web 模块化源码构建，请勿直接修改 dist/ 产物。
+ */
+
+import { CONFIG, STATE } from './state.js';
+import { saveCurrentConfig, isBarWidth } from './config.js';
+import { flashStatusHint } from './host.js';
+
+// 桌面端指令的业务回调由 main.js 注入：bridge 只负责连接与协议，不反向依赖上层模块。
+let handlers = {};
+
+export function setBridgeHandlers(next) {
+  handlers = next || {};
+}
+
+  // ------------------------------------------------------------------------------------
+  // 本地桌面端 WebSocket 同步机制
+  // ------------------------------------------------------------------------------------
+  function stopDesktopBridge() {
+    if (STATE.wsReconnectTimer) {
+      clearTimeout(STATE.wsReconnectTimer);
+      STATE.wsReconnectTimer = null;
+    }
+    if (STATE.wsClient) {
+      try {
+        STATE.wsClient.onopen = null;
+        STATE.wsClient.onmessage = null;
+        STATE.wsClient.onclose = null;
+        STATE.wsClient.onerror = null;
+        STATE.wsClient.close();
+      } catch (e) {}
+      STATE.wsClient = null;
+    }
+    STATE.wsConnecting = false;
+    STATE.wsAuthenticated = false;
+  }
+
+  function toggleDesktopSync(forcedState) {
+    const target = typeof forcedState === 'boolean' ? forcedState : !CONFIG.enableDesktopSync;
+    CONFIG.enableDesktopSync = target;
+    saveCurrentConfig();
+
+    if (CONFIG.enableDesktopSync) {
+      flashStatusHint('🖥️ 已开启桌面同步，正在连接 127.0.0.1:18899...');
+      initDesktopBridge(true);
+    } else {
+      stopDesktopBridge();
+      flashStatusHint('⚪ 已关闭桌面同步 (桌面摸鱼条将停止接收消息)');
+    }
+  }
+
+  function initDesktopBridge(isManual = false) {
+    // 关键守卫：用户显式关闭桌面同步后，绝不发起任何 WebSocket 连接与重连
+    if (!CONFIG.enableDesktopSync) {
+      stopDesktopBridge();
+      return;
+    }
+
+    if (STATE.wsClient && (STATE.wsClient.readyState === WebSocket.OPEN || STATE.wsClient.readyState === WebSocket.CONNECTING)) {
+      if (isManual) flashStatusHint('🟢 桌面端已在连接中');
+      return;
+    }
+
+    if (STATE.wsReconnectTimer) {
+      clearTimeout(STATE.wsReconnectTimer);
+      STATE.wsReconnectTimer = null;
+    }
+
+    STATE.wsConnecting = true;
+
+    try {
+      const wsUrl = `ws://127.0.0.1:${CONFIG.wsPort}`;
+      const ws = new WebSocket(wsUrl);
+      STATE.wsClient = ws;
+
+      ws.onopen = () => {
+        STATE.wsConnecting = false;
+        STATE.wsAuthenticated = false;
+        console.log('[ST-Thief-Book] 已连接桌面端，发送 hello 认证...');
+        try {
+          ws.send(JSON.stringify({ action: 'hello', token: CONFIG.bridgeToken }));
+        } catch (e) {}
+      };
+
+      ws.onmessage = e => {
+        try {
+          const data = JSON.parse(e.data);
+          if (data.action === 'hello_ok') {
+            STATE.wsAuthenticated = true;
+            console.log('[ST-Thief-Book] 桌面端桥接认证成功');
+            flashStatusHint('🟢 桌面端认证成功，同步已开启');
+            syncToDesktop();
+            return;
+          }
+          if (data.action === 'hello_fail') {
+            STATE.wsAuthenticated = false;
+            flashStatusHint('⚠️ 桥接密钥错误：桌面端右键 → 复制桥接密钥，填入脚本设置');
+            return;
+          }
+          if (!STATE.wsAuthenticated) return;
+          if (data.action === 'next') handlers.next?.();
+          else if (data.action === 'prev') handlers.prev?.();
+          else if (data.action === 'boss') handlers.boss?.();
+          else if (data.action === 'swipe') handlers.swipe?.();
+          else if (data.action === 'retry_generation') handlers.retry?.();
+          else if (data.action === 'stop') handlers.stop?.();
+          else if (data.action === 'reply') handlers.reply?.(data.text);
+          else if (data.action === 'open_settings') handlers.openSettings?.();
+          else if (data.action === 'jump_floor') handlers.jumpFloor?.(data.floor);
+          else if (data.action === 'resume') handlers.resume?.(data);
+          else if (data.action === 'follow_latest') handlers.followLatest?.();
+          else if (data.action === 'change_floor') handlers.changeFloor?.(data.delta, data.fromFloor, data.floorRequest, data.quiet);
+          else if (data.action === 'toggle_user_messages') handlers.toggleUserMessages?.();
+          else if (data.action === 'toggle_char_mode') handlers.toggleCharMode?.();
+          else if (data.action === 'toggle_wrap_mode') handlers.toggleWrapMode?.();
+          else if (data.action === 'toggle_minimal_mode') handlers.toggleMinimal?.(data.minimalMode);
+          else if (data.action === 'toggle_layout_mode') handlers.toggleLayout?.();
+          else if (data.action === 'set_window_width' && isBarWidth(data.barWidth)) {
+            if (!CONFIG.barWidthPending && CONFIG.barWidth !== data.barWidth) {
+              CONFIG.barWidth = data.barWidth;
+              saveCurrentConfig();
+            }
+          }
+          else if (data.action === 'update_config' && data.config) {
+            if (typeof data.config.showUserMessages === 'boolean') CONFIG.showUserMessages = data.config.showUserMessages;
+            if (typeof data.config.enableWhitelist === 'boolean') CONFIG.enableWhitelist = data.config.enableWhitelist;
+            const wl = sanitizeTagList(data.config.tagWhitelist);
+            if (wl) CONFIG.tagWhitelist = wl;
+            const bl = sanitizeTagList(data.config.tagBlacklist);
+            if (bl) CONFIG.tagBlacklist = bl;
+            if (typeof data.config.filterActions === 'boolean') CONFIG.filterActions = data.config.filterActions;
+            if (CONFIG_ENUMS.filterMode.includes(data.config.filterMode)) CONFIG.filterMode = data.config.filterMode;
+            if (CONFIG_ENUMS.charNameMode.includes(data.config.charNameMode)) CONFIG.charNameMode = data.config.charNameMode;
+            if (CONFIG_ENUMS.wrapMode.includes(data.config.wrapMode)) CONFIG.wrapMode = data.config.wrapMode;
+            if (typeof data.config.minimalMode === 'boolean') CONFIG.minimalMode = data.config.minimalMode;
+            if (typeof data.config.privacyMode === 'boolean') CONFIG.privacyMode = data.config.privacyMode;
+            if (CONFIG_ENUMS.layoutMode.includes(data.config.layoutMode)) CONFIG.layoutMode = data.config.layoutMode;
+            if (typeof data.config.opacity === 'number') CONFIG.opacity = Math.max(0.15, Math.min(1, data.config.opacity));
+            saveCurrentConfig();
+            refreshLatestMessage(true);
+          }
+        } catch (err) {
+          console.warn('[ST-Thief-Book] 处理桌面端消息错误:', err);
+        }
+      };
+
+      ws.onclose = () => {
+        if (STATE.wsClient !== ws) return;
+        STATE.wsClient = null;
+        STATE.wsConnecting = false;
+        STATE.wsAuthenticated = false;
+
+        // 只有当用户依然开启了桌面同步时，才温和安排重连，若未开启则完全静默
+        if (CONFIG.enableDesktopSync) {
+          if (STATE.wsReconnectTimer) clearTimeout(STATE.wsReconnectTimer);
+          STATE.wsReconnectTimer = setTimeout(() => {
+            if (CONFIG.enableDesktopSync) {
+              initDesktopBridge(false);
+            }
+          }, 10000);
+        }
+      };
+
+      ws.onerror = () => {
+        if (STATE.wsClient !== ws) return;
+        STATE.wsAuthenticated = false;
+        if (isManual) {
+          flashStatusHint('⚠️ 桌面端未开启，请先运行 start_desktop.bat');
+        }
+      };
+    } catch (e) {
+      STATE.wsClient = null;
+      STATE.wsConnecting = false;
+      STATE.wsAuthenticated = false;
+    }
+  }
+
+  function syncToDesktop(pageEdge, floorRequest = null, resumeFloor = null) {
+    if (!CONFIG.enableDesktopSync || !STATE.wsAuthenticated || !STATE.wsClient || STATE.wsClient.readyState !== WebSocket.OPEN) return;
+
+    try {
+      if (CONFIG.barWidthPending) {
+        STATE.wsClient.send(JSON.stringify({ action: 'set_window_width', barWidth: CONFIG.barWidth }));
+        CONFIG.barWidthPending = false;
+        saveCurrentConfig();
+      }
+      const payload = {
+        type: 'sync',
+        charName: STATE.characterName,
+        userName: STATE.userName,
+        floor: STATE.currentMsgId,
+        curIdx: STATE.currentSentenceIndex + 1,
+        totalSentences: STATE.sentences.length,
+        currentSentence: STATE.sentences[STATE.currentSentenceIndex] || '',
+        // 整条消息连成一段：桌面端据此整段分屏（不再按标点一句一翻）
+        fullText: STATE.sentences.join(''),
+        // 当前句在整段里的字符偏移，供桌面端"跳句"定位
+        sentenceOffset: Array.from(STATE.sentences.slice(0, STATE.currentSentenceIndex).join('')).length,
+        pageEdge,
+        floorRequest,
+        resumeFloor,
+        chatId: STATE.chatId,
+        isBossKey: STATE.isBossKey,
+        isGenerating: STATE.isGenerating,
+        generationId: STATE.generationId,
+        generationStatus: STATE.generationStatus,
+        canRetryGeneration: STATE.generationRetry !== null,
+        replyChoices: STATE.replyChoices,
+        // 兼容仍用此字段控制末屏跟随的桌面版本。
+        followGenerating: false,
+        config: {
+          showUserMessages: CONFIG.showUserMessages,
+          enableWhitelist: CONFIG.enableWhitelist,
+          tagWhitelist: CONFIG.tagWhitelist,
+          tagBlacklist: CONFIG.tagBlacklist,
+          filterActions: CONFIG.filterActions,
+          filterMode: CONFIG.filterMode,
+          charNameMode: CONFIG.charNameMode,
+          wrapMode: CONFIG.wrapMode,
+          minimalMode: CONFIG.minimalMode,
+          privacyMode: CONFIG.privacyMode,
+          layoutMode: CONFIG.layoutMode,
+          opacity: CONFIG.opacity
+        }
+      };
+      STATE.wsClient.send(JSON.stringify(payload));
+    } catch (e) {}
+  }
+
+
+export {
+  stopDesktopBridge,
+  toggleDesktopSync,
+  setBridgeHandlers,
+  initDesktopBridge,
+  syncToDesktop
+};
