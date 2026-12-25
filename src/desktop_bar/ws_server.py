@@ -554,6 +554,11 @@ class SimpleWebSocketServer:
             if old is not None and old != target:
                 old_info = self.clients.get(old)
                 old_client_id = old_info.get('client_id') if old_info else None
+                if old_info is not None:
+                    old_info['active'] = False
+            target_info = self.clients.get(target)
+            if target_info is not None:
+                target_info['active'] = True
             self.active_sock = target
             self.active_client_id = client_id
             self.last_active_client_id = client_id
@@ -561,6 +566,7 @@ class SimpleWebSocketServer:
             self.broadcast({'action': 'client_role', 'active': False, 'target': old_client_id})
         self.broadcast({'action': 'client_role', 'active': True, 'target': client_id})
         self._notify_event({'event': 'active_changed', 'clientId': client_id, 'role': 'browser',
+                            'active': True,
                             'protocol': (self.clients.get(target) or {}).get('protocol', 0)})
         return True
 

@@ -43,6 +43,19 @@ from .paths import DATA_DIR, PROJECT_ROOT, resolve_data_dir
 APP_DIR = str(resolve_data_dir(DATA_DIR))   # 运行时数据目录（配置 / 密钥 / pid / 日志）
 BASE_DIR = str(PROJECT_ROOT)   # 启动器与源码所在的项目根
 
+
+def _runtime_dirs():
+    """候选权威数据目录：当前选定根优先，其次主目录、用户家目录（去重）。
+
+    权威根由桌面端统一解析；这里只按同一顺序读取，绝不自行写回或切换根。
+    """
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    seen = []
+    for base in (APP_DIR, str(DATA_DIR), home):
+        if base and base not in seen:
+            seen.append(base)
+    return seen
+
 # ---------------- 热键定义（想改成别的键就改这三行） ----------------
 HOTKEY_BOSS = (ord("B"), "Ctrl+Alt+B")
 HOTKEY_RECALL = (ord("B"), "Ctrl+B")
@@ -311,8 +324,11 @@ def make_bar_icon(size=32):
 # ---------------------------------------------------------------- 摸鱼条操作
 def _config_alpha():
     """从 thief_bar_config.json 读用户设定的透明度，取不到就用 0.5。"""
-    for path in (os.path.join(APP_DIR, "thief_bar_config.json"),
-                 os.path.join(os.path.expanduser("~"), ".st_thief_bar_config.json")):
+    candidates = []
+    for base in _runtime_dirs():
+        candidates.append(os.path.join(base, "thief_bar_config.json"))
+        candidates.append(os.path.join(base, ".st_thief_bar_config.json"))
+    for path in candidates:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 a = float(json.load(f).get("alpha", 0.5))
@@ -490,8 +506,8 @@ def stealth(mode="toggle", verbose=True):
 
 
 def _bridge_token():
-    # 摸鱼条把密钥写在 config 同目录；配置写不下时会退回用户家目录，两处都找
-    for base in (APP_DIR, os.path.expanduser("~")):
+    # 密钥与配置同权威根；迁移尚未完成时按统一顺序回溯其他候选根。
+    for base in _runtime_dirs():
         try:
             with open(os.path.join(base, TOKEN_FILENAME), "r", encoding="utf-8") as f:
                 token = f.read().strip()
@@ -883,11 +899,15 @@ def _pid_from_hwnd(hwnd):
 
 def _pid_of_bar():
     """窗口找不到时读 pidfile 兜底，并验证该 PID 的命令行仍是摸鱼条，防止 stale PID 误杀。"""
-    try:
-        with open(os.path.join(APP_DIR, "thief_bar.pid"), "r", encoding="utf-8") as f:
-            pid = int(f.read().strip())
-    except Exception:
-        return 0
+    pid = 0
+    for base in _runtime_dirs():
+        try:
+            with open(os.path.join(base, "thief_bar.pid"), "r", encoding="utf-8") as f:
+                pid = int(f.read().strip())
+            if pid > 0:
+                break
+        except Exception:
+            continue
     if pid <= 0:
         return 0
     import subprocess

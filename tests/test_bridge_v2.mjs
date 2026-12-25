@@ -92,11 +92,11 @@ const tick = () => new Promise(r => setTimeout(r, 10));
   console.log('ok 2: committed survives refresh; retry only resends receipt');
 }
 
-// 3) accepted 后中断刷新：按基线核对聊天记录，已写入→补记 committed；未写入→允许写一次
+// 3) accepted 后中断刷新：重启后的事务结果未知，即使聊天里出现相同文本也不推断完成、不重写
 {
   const shared = {};
   const p0 = build('chat-A', shared);
-  // 3a) 消息已在聊天记录中（上次写成功但没来得及记 committed）
+  // 3a) 消息已在聊天记录中：仍只回 unknown，不把它当成 committed 的证据
   shared.messages = [{ role: 'assistant', message: '初始正文' }, { role: 'user', message: '核对A' }];
   p0.storage.setItem('ST_THIEF_REPLY_TX_V1', JSON.stringify({
     'r-2': { status: 'in_flight', chatId: p0.chatId, text: '核对A', baseline: 0, updatedAt: 1 }
@@ -104,9 +104,10 @@ const tick = () => new Promise(r => setTimeout(r, 10));
   const p1 = build('chat-A', shared);
   await p1.t.handleReplyRequest({ action: 'reply', text: '核对A', requestId: 'r-2', target: 'cid-A', chatId: p1.chatId });
   assert.equal(p1.logs.length, 0, 'existing user message must not be written twice');
-  assert.deepEqual(p1.receipts.map(r => r.status), ['committed']);
-  assert.equal(JSON.parse(p1.storage.getItem('ST_THIEF_REPLY_TX_V1'))['r-2'].status, 'committed');
-  // 3b) 聊天记录里没有 → 写入一次并提交
+  assert.deepEqual(p1.receipts.map(r => r.status), ['unknown']);
+  assert.equal(p1.receipts.at(-1).reason, 'unconfirmed');
+  assert.equal(JSON.parse(p1.storage.getItem('ST_THIEF_REPLY_TX_V1'))['r-2'].status, 'in_flight');
+  // 3b) 聊天记录里没有：暂时查不到也可能是写入尚未完成，绝不能自动再写一次
   shared.logs = [];
   shared.messages = [{ role: 'assistant', message: '初始正文' }];
   const p2s = build('chat-B', shared);
@@ -115,9 +116,11 @@ const tick = () => new Promise(r => setTimeout(r, 10));
   }));
   const p2 = build('chat-B', shared);
   await p2.t.handleReplyRequest({ action: 'reply', text: '核对B', requestId: 'r-3', target: 'cid-A', chatId: p2.chatId });
-  assert.deepEqual(p2.logs.map(l => l[0]), ['write', 'trigger']);
-  assert.deepEqual(p2.receipts.map(r => r.status), ['accepted', 'committed']);
-  console.log('ok 3: in_flight reconciled against chat before retry');
+  assert.equal(p2.logs.length, 0, 'unconfirmed transaction after reload must not write');
+  assert.deepEqual(p2.receipts.map(r => r.status), ['unknown']);
+  assert.equal(p2.receipts.at(-1).reason, 'unconfirmed');
+  assert.equal(JSON.parse(p2.storage.getItem('ST_THIEF_REPLY_TX_V1'))['r-3'].status, 'in_flight');
+  console.log('ok 3: in_flight after reload stays unknown, never rewritten');
 }
 
 // 4) 同一 requestId 不同文本/不同聊天：拒绝，不写
@@ -129,7 +132,8 @@ const tick = () => new Promise(r => setTimeout(r, 10));
   await v.t.handleReplyRequest({ action: 'reply', text: '别的文本', requestId: 'r-4', target: 'cid-A', chatId: v.chatId });
   const last = v.receipts.at(-1);
   assert.equal(v.logs.length, before);
-  assert.ok(last.status === 'committed' || last.status === 'rejected');
+  assert.equal(last.status, 'rejected');
+  assert.equal(last.reason, 'target_mismatch');
   console.log('ok 4: duplicate requestId never writes twice');
 }
 

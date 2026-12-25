@@ -103,69 +103,217 @@ import { syncToDesktop } from './bridge.js';
   // 事务日志持久化到 localStorage：页面刷新后仍能识别已提交的 requestId，
   // 或核对"已受理但回执中断"的 in_flight 记录，避免重复写入用户消息。
   const REPLY_TX_STORAGE_KEY = 'ST_THIEF_REPLY_TX_V1';
+  // 本页面正在执行中的事务（requestId → 执行上下文）。它只存在于内存，
+  // 用于区分"本页正在写"与"页面重启后的未知事务"：前者重复到达只等待/回执，
+  // 后者绝不能凭聊天记录里搜到相似文本就自动补提交。
+  const replyExecutions = new Map();
+  const REPLY_TX_STATUSES = ['in_flight', 'committed', 'unknown'];
+
+  function normalizeReplyTransaction(rec) {
+    if (!rec || typeof rec !== 'object') return null;
+    if (!REPLY_TX_STATUSES.includes(rec.status)) return null;
+    return {
+      status: rec.status,
+      chatId: typeof rec.chatId === 'string' ? rec.chatId : '',
+      text: typeof rec.text === 'string' ? rec.text : '',
+      target: typeof rec.target === 'string' ? rec.target : '',
+      baseline: Number.isInteger(rec.baseline) ? rec.baseline : -1,
+      updatedAt: Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
+      durable: rec.durable === true
+    };
+  }
+
+  function replyTxRecordKey(requestId) {
+    return REPLY_TX_STORAGE_KEY + ':' + requestId;
+  }
+
+  function serializeReplyTransaction(rec) {
+    const out = {
+      status: rec.status, chatId: rec.chatId, text: rec.text, target: rec.target,
+      baseline: rec.baseline, updatedAt: rec.updatedAt
+    };
+    if (rec.status === 'committed') out.durable = true;
+    return out;
+  }
+
+  // 读取事务日志的完整并集：兼容旧版单键索引（ST_THIEF_REPLY_TX_V1），
+  // 也兼容每事务独立键（ST_THIEF_REPLY_TX_V1:<requestId>）。多标签页并发写入时
+  // 各自只改自己的键，不会把另一页刚写入的事务覆盖掉。
+  function readStoredReplyTransactions() {
+    const stored = {};
+    try {
+      if (typeof localStorage === 'undefined') return stored;
+      try {
+        const raw = localStorage.getItem(REPLY_TX_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        if (parsed && typeof parsed === 'object') {
+          Object.keys(parsed).forEach(k => {
+            const rec = normalizeReplyTransaction(parsed[k]);
+            if (!rec) return;
+            if (rec.status === 'committed') rec.durable = true;
+            stored[k] = rec;
+          });
+        }
+      } catch (e) {}
+      try {
+        const prefix = REPLY_TX_STORAGE_KEY + ':';
+        if (typeof localStorage.key === 'function' && typeof localStorage.length === 'number') {
+          const keys = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (typeof k === 'string' && k.startsWith(prefix)) keys.push(k);
+          }
+          keys.forEach(k => {
+            const rid = k.slice(prefix.length);
+            if (!rid) return;
+            try {
+              const rec = normalizeReplyTransaction(JSON.parse(localStorage.getItem(k)));
+              if (!rec) return;
+              if (rec.status === 'committed') rec.durable = true;
+              const merged = mergeReplyTransaction(stored[rid], rec);
+              const out = Object.assign({}, merged);
+              if (out.status === 'committed') {
+                out.durable = (stored[rid] && stored[rid].status === 'committed' && stored[rid].durable === true)
+                  || (rec.status === 'committed' && rec.durable === true);
+              } else {
+                delete out.durable;
+              }
+              stored[rid] = out;
+            } catch (e) {}
+          });
+        }
+      } catch (e) {}
+    } catch (e) {}
+    return stored;
+  }
 
   function hydrateReplyTransactions() {
     const txs = STATE.replyTransactions || (STATE.replyTransactions = {});
     try {
       if (typeof localStorage === 'undefined') return txs;
-      const raw = localStorage.getItem(REPLY_TX_STORAGE_KEY);
-      if (!raw) return txs;
-      const saved = JSON.parse(raw);
-      if (!saved || typeof saved !== 'object') return txs;
-      Object.keys(saved).forEach(k => {
-        const rec = saved[k];
-        if (txs[k] || !rec || typeof rec !== 'object') return;
-        if (rec.status !== 'in_flight' && rec.status !== 'committed') return;
-        txs[k] = {
-          status: rec.status,
-          chatId: typeof rec.chatId === 'string' ? rec.chatId : '',
-          text: typeof rec.text === 'string' ? rec.text : '',
-          baseline: Number.isInteger(rec.baseline) ? rec.baseline : -1,
-          updatedAt: Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0
-        };
+      const stored = readStoredReplyTransactions();
+      Object.keys(stored).forEach(k => {
+        const rec = stored[k];
+        const current = normalizeReplyTransaction(txs[k]);
+        if (!current) { txs[k] = rec; return; }
+        const merged = mergeReplyTransaction(current, rec);
+        const out = Object.assign({}, merged);
+        if (out.status === 'committed') {
+          out.durable = (current.status === 'committed' && current.durable === true)
+            || (rec.status === 'committed' && rec.durable === true);
+        } else {
+          delete out.durable;
+        }
+        txs[k] = out;
       });
     } catch (e) {}
     return txs;
   }
 
+  // 合并两页共享同一 localStorage 日志时，committed 优先于 in_flight/unknown；
+  // 同状态取较新记录，避免多标签先后写入互相覆盖。
+  function mergeReplyTransaction(older, newer) {
+    if (!older) return newer;
+    if (!newer) return older;
+    if (older.status === 'committed' && newer.status !== 'committed') return older;
+    if (newer.status === 'committed' && older.status !== 'committed') return newer;
+    return (newer.updatedAt || 0) >= (older.updatedAt || 0) ? newer : older;
+  }
+
+  // 返回 true 才表示事务状态已持久化。失败时不改动内存日志、不淘汰记录，
+  // 由调用方安全拒绝或停在未知状态，绝不能当作已落盘继续写入用户消息。
   function saveReplyTransactions() {
     try {
-      if (typeof localStorage === 'undefined') return;
-      const txs = STATE.replyTransactions || {};
+      if (typeof localStorage === 'undefined') return false;
+      const txs = STATE.replyTransactions || (STATE.replyTransactions = {});
+      const stored = readStoredReplyTransactions();
       const records = {};
+      Object.keys(stored).forEach(k => { records[k] = stored[k]; });
       Object.keys(txs).forEach(k => {
-        const rec = txs[k];
-        if (rec && typeof rec === 'object' && (rec.status === 'in_flight' || rec.status === 'committed')) records[k] = rec;
+        const rec = normalizeReplyTransaction(txs[k]);
+        if (!rec) return;
+        const merged = mergeReplyTransaction(records[k], rec);
+        const out = Object.assign({}, merged);
+        if (out.status !== 'committed') delete out.durable;
+        else if (merged.status === 'committed') {
+          out.durable = (records[k] && records[k].status === 'committed' && records[k].durable === true)
+            || (rec.status === 'committed' && rec.durable === true);
+        }
+        records[k] = out;
       });
-      const keys = Object.keys(records);
+      const evicted = [];
+      let keys = Object.keys(records);
       if (keys.length > 100) {
-        keys.sort((a, b) => (records[a].updatedAt || 0) - (records[b].updatedAt || 0));
-        keys.slice(0, keys.length - 100).forEach(k => { delete records[k]; delete txs[k]; });
+        // 只淘汰最旧的已提交记录；未确认事务（in_flight/unknown）无限期保留。
+        const committedKeys = keys
+          .filter(k => records[k].status === 'committed')
+          .sort((a, b) => (records[a].updatedAt || 0) - (records[b].updatedAt || 0));
+        const overflow = keys.length - 100;
+        committedKeys.slice(0, overflow).forEach(k => { evicted.push(k); delete records[k]; });
       }
-      localStorage.setItem(REPLY_TX_STORAGE_KEY, JSON.stringify(records));
-    } catch (e) {}
+      keys = Object.keys(records);
+      const serialized = {};
+      Object.keys(records).forEach(k => { serialized[k] = serializeReplyTransaction(records[k]); });
+      // 先快照将被改动的键，任何一步失败都回滚，避免留下半写的事务日志。
+      const touched = new Set([REPLY_TX_STORAGE_KEY]);
+      keys.forEach(k => touched.add(replyTxRecordKey(k)));
+      evicted.forEach(k => touched.add(replyTxRecordKey(k)));
+      const backup = [];
+      touched.forEach(k => {
+        let value = null;
+        try { value = localStorage.getItem(k); } catch (e) {}
+        backup.push([k, value]);
+      });
+      try {
+        keys.forEach(k => {
+          localStorage.setItem(replyTxRecordKey(k), JSON.stringify(serialized[k]));
+        });
+        evicted.forEach(k => {
+          localStorage.removeItem(replyTxRecordKey(k));
+        });
+        localStorage.setItem(REPLY_TX_STORAGE_KEY, JSON.stringify(serialized));
+      } catch (err) {
+        // best-effort 回滚：恢复旧值/删除新建键，保持调用方看到“未持久化成功”。
+        backup.forEach(([k, value]) => {
+          try {
+            if (value === null) localStorage.removeItem(k);
+            else localStorage.setItem(k, value);
+          } catch (e) {}
+        });
+        return false;
+      }
+      // 写入成功后再同步内存：被淘汰记录的键与已落盘记录保持一致。
+      Object.keys(txs).forEach(k => {
+        const rec = normalizeReplyTransaction(txs[k]);
+        if (!rec) { delete txs[k]; return; }
+        const merged = serialized[k];
+        if (!merged) { delete txs[k]; return; }
+        rec.status = merged.status;
+        rec.chatId = merged.chatId;
+        rec.text = merged.text;
+        rec.target = merged.target;
+        rec.baseline = merged.baseline;
+        rec.updatedAt = merged.updatedAt;
+        if (rec.status === 'committed') rec.durable = true;
+        else delete rec.durable;
+        txs[k] = rec;
+      });
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
-  function messagePlainTexts(msg) {
-    if (!msg) return [];
-    const raw = [msg.message, msg.mes].concat(Array.isArray(msg.swipes) ? msg.swipes : []);
-    return raw.filter(t => typeof t === 'string').map(t => t.trim());
-  }
-
-  function findCommittedUserMessage(record) {
-    try {
-      if (typeof getLastMessageId !== 'function' || typeof getChatMessages !== 'function') return false;
-      const last = getLastMessageId();
-      const start = Math.max(0, Number.isInteger(record.baseline) ? record.baseline + 1 : 0);
-      for (let i = start; i <= last; i++) {
-        const msg = getChatMessages(i)?.[0];
-        if (!msg) continue;
-        const isUser = Boolean(msg.is_user) || msg.role === 'user';
-        if (!isUser) continue;
-        if (messagePlainTexts(msg).includes(record.text)) return true;
-      }
-    } catch (e) {}
-    return false;
+  function replyTxIdentityError(rec, data, text, chatId) {
+    if (!rec) return '';
+    if (rec.text !== text) return 'target_mismatch';
+    // v4.10.16 落盘的历史记录没有 target 字段：只对带 target 的记录做强校验；
+    // 历史记录也仅用于重发 committed 回执或返回 unknown，绝不会据此再次写入。
+    if (rec.target && rec.target !== (data.target || '')) return 'target_mismatch';
+    const incomingChat = typeof chatId === 'string' ? chatId : '';
+    const storedChat = typeof rec.chatId === 'string' ? rec.chatId : '';
+    if (storedChat !== incomingChat) return 'chat_changed';
+    return '';
   }
 
   async function handleReplyRequest(data) {
@@ -181,40 +329,59 @@ import { syncToDesktop } from './bridge.js';
       sendReplyReceipt(data, 'rejected', 'empty');
       return;
     }
+    if (!requestId) {
+      sendReplyReceipt(data, 'rejected', 'target_mismatch');
+      return;
+    }
+    // 聊天身份：优先取消息里的 chatId；旧调用未带时按本页当前聊天归一化后再做严格比对。
+    const rawChatId = typeof data?.chatId === 'string' && data.chatId ? data.chatId : '';
+    const chatId = rawChatId || getActiveChatId();
+
+    // 1) 同一页面正在执行的请求：只等待/回执，绝不因 isGenerating=false 而再次写入。
+    const active = replyExecutions.get(requestId);
+    if (active) {
+      const activeError = active.text !== text ? 'target_mismatch'
+        : (active.target !== data.target ? 'target_mismatch'
+          : (active.chatId !== chatId ? 'chat_changed' : ''));
+      if (activeError) {
+        sendReplyReceipt(data, 'rejected', activeError);
+        return;
+      }
+      if (active.settled) {
+        if (active.outcome === 'committed') sendReplyReceipt(data, 'committed');
+        else if (active.outcome === 'rejected') sendReplyReceipt(data, 'rejected', active.reason || 'write_failed');
+        else sendReplyReceipt(data, 'unknown', active.reason || 'persist_failed');
+        return;
+      }
+      sendReplyReceipt(data, 'accepted');
+      const outcome = await active.promise;
+      if (outcome === 'committed') sendReplyReceipt(data, 'committed');
+      else if (outcome === 'rejected') sendReplyReceipt(data, 'rejected', active.reason || 'write_failed');
+      else sendReplyReceipt(data, 'unknown', active.reason || 'persist_failed');
+      return;
+    }
+
+    // 2) 页面重启后恢复出的历史事务：只信持久化状态，绝不用相同文本推断“已完成”。
     const txs = hydrateReplyTransactions();
-    if (requestId) {
-      const prev = txs[requestId];
-      const prevStatus = prev && typeof prev === 'object' ? prev.status : prev;
-      if (prevStatus === 'committed') {
-        // 回执丢过一次也没关系：只重发 committed，绝不重复创建用户消息
+    const prev = normalizeReplyTransaction(txs[requestId]);
+    if (prev) {
+      const identityError = replyTxIdentityError(prev, data, text, chatId);
+      if (identityError) {
+        sendReplyReceipt(data, 'rejected', identityError);
+        return;
+      }
+      if (prev.status === 'committed' && txs[requestId]?.durable !== false) {
+        // 只有持久化记录明确标为 committed 时才重发回执。
         sendReplyReceipt(data, 'committed');
         return;
       }
-      if (prevStatus === 'in_flight') {
-        if (prev && typeof prev === 'object' && prev.text && prev.text !== text) {
-          sendReplyReceipt(data, 'rejected', 'target_mismatch');
-          return;
-        }
-        if (prev && typeof prev === 'object' && prev.chatId && data?.chatId && prev.chatId !== data.chatId) {
-          sendReplyReceipt(data, 'rejected', 'chat_changed');
-          return;
-        }
-        if (prev && typeof prev === 'object' && findCommittedUserMessage(prev)) {
-          // 上次已真正写入（回执中断/页面刷新）：补记 committed 并补发回执，不重复写入
-          prev.status = 'committed';
-          prev.updatedAt = Date.now();
-          saveReplyTransactions();
-          sendReplyReceipt(data, 'committed');
-          return;
-        }
-        // 上次只做到 accepted、聊天记录里找不到该消息；继续复核前先确认当前不忙
-        if (STATE.isGenerating) {
-          sendReplyReceipt(data, 'rejected', 'busy');
-          return;
-        }
-      }
+      // in_flight / unknown：结果不确定，只告知未知，等待用户核对，不自动重放写入。
+      sendReplyReceipt(data, 'unknown', 'unconfirmed');
+      return;
     }
-    if (typeof data?.chatId === 'string' && data.chatId && getActiveChatId() !== data.chatId) {
+
+    // 3) 全新事务：先完成所有校验与原子日志落盘，再发 accepted 并写入。
+    if (getActiveChatId() !== chatId) {
       sendReplyReceipt(data, 'rejected', 'chat_changed');
       return;
     }
@@ -222,38 +389,105 @@ import { syncToDesktop } from './bridge.js';
       sendReplyReceipt(data, 'rejected', 'busy');
       return;
     }
+    // 本页已有慢写入尚未结束时，新的 requestId 也必须等待，不能并行写入第二条消息。
+    for (const [rid, exec] of replyExecutions) {
+      if (rid !== requestId && exec && !exec.settled) {
+        sendReplyReceipt(data, 'rejected', 'busy');
+        return;
+      }
+    }
     if (typeof createChatMessages !== 'function') {
       sendReplyReceipt(data, 'rejected', 'write_failed');
       return;
     }
+    const txChatId = chatId;
     const baseline = typeof getLastMessageId === 'function' ? getLastMessageId() : -1;
-    if (requestId) {
-      txs[requestId] = {
-        status: 'in_flight', chatId: typeof data.chatId === 'string' ? data.chatId : getActiveChatId(),
-        text, baseline: Number.isInteger(baseline) ? baseline : -1, updatedAt: Date.now()
-      };
-      saveReplyTransactions();
-      sendReplyReceipt(data, 'accepted');
-    }
-    try {
-      await createChatMessages([{ role: 'user', message: text }]);
-    } catch (e) {
-      console.warn('[ST-Thief-Book] 写入用户消息失败:', e);
-      if (requestId) {
-        delete txs[requestId];
-        saveReplyTransactions();
-        sendReplyReceipt(data, 'rejected', 'write_failed');
-      }
+    txs[requestId] = {
+      status: 'in_flight', chatId: txChatId, text, target: data.target,
+      baseline: Number.isInteger(baseline) ? baseline : -1, updatedAt: Date.now()
+    };
+    if (!saveReplyTransactions()) {
+      // 持久化失败：安全拒绝，绝不静默继续写用户消息。
+      delete txs[requestId];
+      sendReplyReceipt(data, 'rejected', 'persist_failed');
       return;
     }
-    if (requestId) {
+    let resolveOutcome;
+    const promise = new Promise(resolve => { resolveOutcome = resolve; });
+    const execution = { text, chatId: txChatId, target: data.target, settled: false,
+      outcome: 'unknown', reason: '', promise };
+    replyExecutions.set(requestId, execution);
+    while (replyExecutions.size > 100) {
+      const oldest = replyExecutions.keys().next().value;
+      if (oldest === requestId) break;
+      const oldestExec = replyExecutions.get(oldest);
+      if (oldestExec && !oldestExec.settled) {
+        // 跳过仍在执行的慢写入，绝不淘汰未结算事务的执行上下文。
+        let removed = false;
+        for (const [rid, exec] of replyExecutions) {
+          if (rid === requestId) continue;
+          if (exec && exec.settled) {
+            replyExecutions.delete(rid);
+            removed = true;
+            break;
+          }
+        }
+        if (!removed) break;
+      } else {
+        replyExecutions.delete(oldest);
+      }
+    }
+    // 先登记执行上下文再回执：任何并发/重入的相同 requestId 都只会等待同一个 Promise。
+    sendReplyReceipt(data, 'accepted');
+
+    let outcome = 'unknown';
+    let reason = 'persist_failed';
+    try {
+      await createChatMessages([{ role: 'user', message: text }]);
+      // 写入期间聊天已切换：不能确认结果属于哪个聊天，也不能在新聊天里触发续写。
+      if (getActiveChatId() !== txChatId) {
+        txs[requestId] = {
+          status: 'unknown', chatId: txChatId, text, target: data.target,
+          baseline: Number.isInteger(baseline) ? baseline : -1, updatedAt: Date.now()
+        };
+        saveReplyTransactions();
+        outcome = 'unknown';
+        reason = 'chat_changed';
+        sendReplyReceipt(data, 'unknown', 'chat_changed');
+      } else {
+        // 消息已写入：尝试持久化为 committed。写日志失败则停在未知，不继续触发生成。
+        txs[requestId] = {
+          status: 'committed', chatId: txChatId, text, target: data.target,
+          baseline: Number.isInteger(baseline) ? baseline : -1, updatedAt: Date.now(), durable: false
+        };
+        if (saveReplyTransactions() && txs[requestId]?.status === 'committed' && txs[requestId]?.durable === true) {
+          outcome = 'committed';
+          reason = '';
+          sendReplyReceipt(data, 'committed');
+        } else {
+          outcome = 'unknown';
+          reason = 'persist_failed';
+          sendReplyReceipt(data, 'unknown', 'persist_failed');
+        }
+      }
+    } catch (e) {
+      console.warn('[ST-Thief-Book] 写入用户消息失败:', e);
+      // 写入抛出后结果可能不确定：落盘为 unknown，并回执 unknown（不是可安全重试的 rejected），
+      // 后续同 ID 只返回未确认，绝不自动再写一次。
       txs[requestId] = {
-        status: 'committed', chatId: typeof data.chatId === 'string' ? data.chatId : getActiveChatId(),
-        text, baseline: Number.isInteger(baseline) ? baseline : -1, updatedAt: Date.now()
+        status: 'unknown', chatId: txChatId, text, target: data.target,
+        baseline: Number.isInteger(baseline) ? baseline : -1, updatedAt: Date.now()
       };
       saveReplyTransactions();
-      sendReplyReceipt(data, 'committed');
+      outcome = 'unknown';
+      reason = 'write_failed';
+      sendReplyReceipt(data, 'unknown', 'write_failed');
     }
+    execution.settled = true;
+    execution.outcome = outcome;
+    execution.reason = reason;
+    resolveOutcome(outcome);
+    if (outcome !== 'committed') return;
     STATE.followLatest = true;
     if (STATE.isGenerating) return;
     const attempt = beginGeneration('/trigger', true);

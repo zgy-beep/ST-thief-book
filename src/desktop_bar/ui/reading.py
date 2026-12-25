@@ -282,9 +282,15 @@ class ReadingMixin:
     def action_swipe(self):
         if self.is_generating:
             return
+        if getattr(self, '_bound_client_protocol', 0) < 2:
+            self.flash_hint("酒馆脚本协议较旧，已停用生成/重试；请同时升级桌面端与酒馆脚本")
+            return
         action = 'retry_generation' if self._can_retry_generation else 'swipe'
         if not self.server.broadcast({'action': action}):
             self.flash_hint("酒馆桥接未连接")
 
     def action_stop(self):
+        if getattr(self, '_bound_client_protocol', 0) < 2:
+            self.flash_hint("酒馆脚本协议较旧，已停用生成控制；请同时升级双端")
+            return
         self.server.broadcast({'action': 'stop'})

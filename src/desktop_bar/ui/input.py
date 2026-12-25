@@ -250,7 +250,16 @@ class InputMixin:
             return "break"
         # 生产环境 __init__ 会显式置 0/2；测试桩未提供该属性时按新协议处理
         proto = getattr(self, '_bound_client_protocol', 2)
+        if proto < 2:
+            # 混版保护：旧协议没有事务与幂等去重，桌面端只读同步，绝不发送写操作。
+            self.flash_hint("桌面端或酒馆脚本版本较旧，已停用回复发送；草稿已保留，请同时升级双端后重试")
+            return "break"
         pending = getattr(self, '_pending_reply', None)
+        if isinstance(pending, dict) and pending.get('text') != text:
+            # 上一笔事务尚未确认时，不允许更换文本另开请求覆盖落盘记录
+            # （否则旧事务会从持久化记录里消失，慢写入重试可能重复）。
+            self.flash_hint("上一笔发送尚未确认，草稿已保留；请先核对酒馆记录或恢复原文本重试同一次请求")
+            return "break"
         if isinstance(pending, dict) and pending.get('text') == text:
             status = pending.get('status')
             if status in ('sent', 'unknown'):
@@ -264,26 +273,10 @@ class InputMixin:
             if status == 'accepted':
                 self.flash_hint("已受理，等待酒馆写入完成…")
                 return "break"
+        previous_pending = pending
         target = getattr(self, '_bound_client_id', None)
         if not target:
             self.flash_hint("酒馆标签页尚未就绪，草稿已保留")
-            return "break"
-        if proto < 2:
-            # 旧版页面没有事务与幂等去重：退回一次性发送，绝不自动重试
-            payload = {'action': 'reply', 'text': text}
-            if self.server.broadcast(payload):
-                try:
-                    self.entry_reply.delete(0, tk.END)
-                except Exception:
-                    pass
-                self._boss_reply_user = False
-                self._pending_reply = None
-                remove = getattr(self, '_remove_pending_reply_file', None)
-                if callable(remove):
-                    remove()
-                self.flash_hint("已发送（旧版脚本无回执，请留意酒馆是否收到）")
-            else:
-                self.flash_hint("酒馆桥接未连接，草稿已保留")
             return "break"
         chat_id = getattr(self, '_bound_chat_id', None)
         request_id = 'r-' + secrets.token_hex(8)
@@ -296,8 +289,11 @@ class InputMixin:
         }
         self._pending_reply = pending
         persist = getattr(self, '_persist_pending_reply', None)
-        if callable(persist):
-            persist(pending)
+        if callable(persist) and persist(pending) is not True:
+            # 事务日志未能落盘：安全拒绝发送，草稿保留，避免重启后重复写入。
+            self._pending_reply = previous_pending
+            self.flash_hint("无法保存发送事务，已停止发送；草稿已保留，请检查存储后重试")
+            return "break"
         if self.server.broadcast(payload):
             self.flash_hint("已发送，等待酒馆接收确认…")
             arm = getattr(self, '_arm_pending_reply_timeout', None)

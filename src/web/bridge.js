@@ -133,6 +133,12 @@ function setBridgeHandlers(next) {
             }
             return;
           }
+          // 混版保护：旧协议桌面端只能同步阅读；新网页绝不执行发送/生成等写操作。
+          const legacyWriteActions = ['swipe', 'retry_generation', 'stop', 'reply'];
+          if (STATE.wsBridgeProtocol !== BRIDGE_PROTOCOL_VERSION && legacyWriteActions.includes(data.action)) {
+            flashStatusHint('ℹ️ 桌面端协议较旧：仅同步阅读，发送/生成操作已停用，请同时升级双端');
+            return;
+          }
           if (data.action === 'next') handlers.next?.();
           else if (data.action === 'prev') handlers.prev?.();
           else if (data.action === 'boss') {

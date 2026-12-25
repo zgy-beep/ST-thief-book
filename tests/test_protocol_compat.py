@@ -105,18 +105,18 @@ class Bar(InputMixin, ConfigMixin):
         self.width = width
 
 
-# ---------------- 1) 新桌面 + 旧网页（hello 无 protocol） ----------------
+# ---------------- 1) 新桌面 + 旧网页（hello 无 protocol）：只读，禁用写入并保留草稿 ----------------
 with tempfile.TemporaryDirectory() as td:
     b = Bar(td)
     b._bound_client_protocol = 0
     b.entry_reply.v = '旧页面'
     b._submit_reply()
-    f = b.server.frames[-1]
-    assert f == {'action': 'reply', 'text': '旧页面'}, f
-    assert b.entry_reply.v == '', 'legacy fire-and-forget clears draft once sent'
+    assert b.server.frames == [], 'legacy page must not receive reply/write commands'
+    assert b.entry_reply.v == '旧页面', 'draft must stay when peer protocol is too old'
     assert b._pending_reply is None
     assert not os.path.exists(b._pending_reply_file())
-    # 旧页面不支持回执：广播失败仍保留草稿，不自动重试
+    assert any('升级' in h for h in b.hints), b.hints
+    # 旧页面即使断线也保持只读：不广播、不清稿
     b2 = Bar(td)
     b2._bound_client_protocol = 0
     b2.server.ok = False
@@ -124,8 +124,10 @@ with tempfile.TemporaryDirectory() as td:
     b2._submit_reply()
     assert b2.entry_reply.v == '断线草稿'
     assert b2._pending_reply is None
-    # 已落盘的待确认事务遇到旧页面：保留草稿，不重发
+    assert b2.server.frames == []
+    # 已落盘的待确认事务遇到旧页面：保留草稿与事务，不重发
     b3 = Bar(td)
+    b3._bound_client_protocol = 2
     b3.entry_reply.v = '待确认'
     b3._submit_reply()
     rid = b3._pending_reply['requestId']
@@ -134,7 +136,7 @@ with tempfile.TemporaryDirectory() as td:
     b3._submit_reply()
     assert len(b3.server.frames) == frames, 'legacy page must not auto-retry a pending transaction'
     assert b3.entry_reply.v == '待确认' and b3._pending_reply['requestId'] == rid
-    print('ok old web on new desktop: single fire-and-forget, no auto retry')
+    print('ok old web on new desktop: read-only, write disabled, draft and pending preserved')
 
 # ---------------- 2) 新桌面重启恢复待确认事务 ----------------
 with tempfile.TemporaryDirectory() as td:

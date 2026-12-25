@@ -33,6 +33,9 @@ class Entry:
     def delete(self, *a):
         self.v = ''
 
+    def insert(self, idx, text):
+        self.v = self.v[:idx] + text + self.v[idx:]
+
 
 class Root:
     def __init__(self):
@@ -200,33 +203,78 @@ with tempfile.TemporaryDirectory() as td:
     assert b._chat_id == 'chatA', 'chat switch snapshot rejected during pending reply'
     print('ok P1-01/P1-02 chat-change snapshot blocked while reply pending')
 
-# ---- P2-04: fallback save + next launch load ----
+# ---- P1-03/P2-04: 保存失败不切权威位置；选定来源后统一迁移配置、密钥、事务等 ----
+import time as _time
 with tempfile.TemporaryDirectory() as td:
+    home = os.path.join(td, 'home')
+    primary_dir = os.path.join(td, 'data-dir')
+    os.makedirs(home); os.makedirs(primary_dir)
+    fallback = os.path.join(home, '.st_thief_bar_config.json')
     old_home = os.environ.get('HOME')
-    os.environ['HOME'] = td
+    os.environ['HOME'] = home
     try:
-        p = os.path.join(td, 'bad-dir', 'thief_bar_config.json')
+        p = os.path.join(primary_dir, 'thief_bar_config.json')
         b = Bar(td)
         b.config_file = p
-        real_write = b._atomic_write_json
+        b.width = 1010
+        b.entry_reply.v = '原目录待确认草稿'
+        b._submit_reply()
+        rid = b._pending_reply['requestId']
+        with open(os.path.join(primary_dir, 'thief_bar_bridge.token'), 'w', encoding='utf-8') as f:
+            f.write('tok-primary')
 
         def guarded(path, data):
-            if path == b.config_file and 'bad-dir' in str(path):
+            if str(path) == p:
                 raise OSError('simulated unwritable')
             return ConfigMixin._atomic_write_json(path, data)
 
         b._atomic_write_json = guarded
-        b.width = 1010
-        b._save_config()
-        assert b.config_file == td + '/.st_thief_bar_config.json', b.config_file
-        assert json.load(open(b.config_file, encoding='utf-8'))['barWidth'] == 1010
+        assert b._save_config() is False, 'save must report failure'
+        assert b.config_file == p, 'failed save must not switch authoritative config path'
+        assert not os.path.exists(fallback), 'failed save must not silently write HOME fallback'
+        assert os.path.exists(b._pending_reply_file()), 'pending transaction stays in original data dir'
+        assert not os.path.exists(os.path.join(home, 'thief_bar_pending_reply.json'))
+
+        # 备用配置更新（例如此前失败保存留下的新文件）：启动选中它，缺失的密钥/事务复制过去，原文件保留
+        # 主目录原先已有旧配置（宽度 860）；保存失败没有改写它
+        base_saved = _time.time() - 100
+        with open(p, 'w', encoding='utf-8') as f:
+            json.dump({'barWidth': 860, 'savedAt': base_saved}, f)
+        with open(fallback, 'w', encoding='utf-8') as f:
+            json.dump({'barWidth': 1020, 'savedAt': base_saved + 100}, f)
+        with open(os.path.join(home, 'thief_bar_bridge.token'), 'w', encoding='utf-8') as f:
+            f.write('tok-fallback')
         n = Bar(td)
         n.config_file = p
         n.config = {'strictWhitelist': True}
         ConfigMixin._load_config(n)
-        assert n.width == 1010, n.width
-        assert n.config_file == td + '/.st_thief_bar_config.json'
-        print('ok P2-04 fallback saved and reloaded next launch')
+        n._load_or_create_bridge_token()
+        assert os.path.normpath(n.config_file) == os.path.normpath(fallback) and n.width == 1020, (n.config_file, n.width)
+        assert os.path.dirname(n.token_file) == home
+        assert open(n.token_file, encoding='utf-8').read() == 'tok-fallback', 'existing target token kept'
+        assert os.path.exists(os.path.join(home, 'thief_bar_bridge.token'))
+        assert os.path.exists(os.path.join(home, 'thief_bar_pending_reply.json')), 'pending migrated to chosen root'
+        assert json.load(open(os.path.join(home, 'thief_bar_pending_reply.json'), encoding='utf-8'))['requestId'] == rid
+        assert os.path.exists(os.path.join(primary_dir, 'thief_bar_pending_reply.json')), 'source pending preserved'
+        assert open(os.path.join(primary_dir, 'thief_bar_bridge.token'), encoding='utf-8').read() == 'tok-primary'
+        n._restore_pending_reply()
+        assert n.entry_reply.v == '原目录待确认草稿' and n._pending_reply['requestId'] == rid
+        assert n._pending_reply['status'] == 'unknown'
+
+        # 主配置重新变为更新：选回主目录，把主目录缺失的运行时文件从备用目录迁回，已有主密钥不被覆盖
+        with open(p, 'w', encoding='utf-8') as f:
+            json.dump({'barWidth': 900, 'savedAt': base_saved + 200}, f)
+        os.remove(os.path.join(primary_dir, 'thief_bar_pending_reply.json'))
+        r = Bar(td)
+        r.config_file = p
+        r.config = {'strictWhitelist': True}
+        ConfigMixin._load_config(r)
+        r._load_or_create_bridge_token()
+        assert r.config_file == p and r.width == 900, (r.config_file, r.width)
+        assert open(r.token_file, encoding='utf-8').read() == 'tok-primary'
+        assert os.path.exists(os.path.join(primary_dir, 'thief_bar_pending_reply.json')), 'missing runtime file restored'
+        assert os.path.exists(os.path.join(home, 'thief_bar_pending_reply.json')), 'fallback source preserved'
+        print('ok P1-03/P2-04 failed save keeps authority; chosen source migrates secrets/pending without overwrite')
     finally:
         if old_home is None:
             os.environ.pop('HOME', None)

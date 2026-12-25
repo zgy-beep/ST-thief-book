@@ -22,7 +22,10 @@ from html import unescape
 from tkinter import font as tkfont
 from tkinter import simpledialog
 from urllib.parse import urlparse
-from ..paths import PID_NAME, config_path, ensure_data_dir
+from ..paths import (
+    PID_NAME, PENDING_NAME, config_path, ensure_data_dir, config_freshness,
+    migrate_runtime_files,
+)
 from ..themes import BOSS_STYLES, BOSS_PLACEHOLDERS, DEFAULT_BOSS_STYLE
 from ..features import FEATURES
 from .dpi import _enable_dpi_awareness
@@ -174,9 +177,8 @@ class ConfigMixin:
     def _resolve_config_path_for_load(self):
         """在主配置与 HOME 备用配置之间选择有效且最新的一份。
 
-        来源统一：选定哪个文件，后续的密钥/草稿/位置/PID 都从它的目录派生。
-        主目录只读时保存会落到备用；之后主目录恢复（旧主配置仍在）也不能把
-        较新的备用配置盖掉，因此按 savedAt（缺省看 mtime）取较新者。
+        来源统一：选定权威根目录后，把另一目录缺失的密钥/待确认事务/位置/PID/热键日志
+        复制过来（保留原文件、不覆盖已有文件），后续全部从该根派生。
         """
         path = self.config_file
         fallback = ConfigMixin._fallback_config_path()
@@ -186,27 +188,18 @@ class ConfigMixin:
             same = False
         if same:
             return
-
-        def freshness(fp):
-            if not os.path.isfile(fp):
-                return None
-            try:
-                with open(fp, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                if not isinstance(data, dict):
-                    return None
-                stamp = data.get('savedAt')
-                stamp = float(stamp) if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) else 0.0
-                return (stamp, os.stat(fp).st_mtime_ns)
-            except Exception:
-                return None
-
-        primary_f = freshness(path)
-        fallback_f = freshness(fallback)
-        if fallback_f is None:
-            return
-        if primary_f is None or fallback_f > primary_f:
+        primary_f = config_freshness(path)
+        fallback_f = config_freshness(fallback)
+        primary_dir = os.path.dirname(os.path.abspath(path))
+        fallback_dir = os.path.dirname(os.path.abspath(fallback))
+        if fallback_f is not None and (primary_f is None or fallback_f > primary_f):
             self.config_file = fallback
+            source_dir, target_dir = primary_dir, fallback_dir
+        else:
+            self.config_file = path
+            source_dir, target_dir = fallback_dir, primary_dir
+        if source_dir != target_dir:
+            migrate_runtime_files(source_dir, target_dir)
 
     def _load_config(self):
         ConfigMixin._resolve_config_path_for_load(self)
@@ -314,13 +307,14 @@ class ConfigMixin:
                     data[key] = self.config[key]
         try:
             self._atomic_write_json(self.config_file, data)
-        except Exception:
-            try:
-                home_cfg = ConfigMixin._fallback_config_path()
-                self._atomic_write_json(home_cfg, data)
-                self.config_file = home_cfg
-            except Exception as err:
-                print(f"[Save Config Error]: {err}", flush=True)
+            self._last_save_error = None
+            return True
+        except Exception as err:
+            # 保存失败时绝不静默改用 HOME 备用文件或切换权威位置：
+            # 否则配置会去了另一边，而密钥/事务仍留在原目录，造成数据分裂。
+            self._last_save_error = err
+            print(f"[Save Config Error]: {err}", flush=True)
+            return False
 
     # ---------------- 阅读位置记忆 ----------------
     @staticmethod
@@ -557,13 +551,14 @@ class ConfigMixin:
             pass
 
     def _pending_reply_file(self):
-        return os.path.join(os.path.dirname(self.config_file), 'thief_bar_pending_reply.json')
+        return os.path.join(os.path.dirname(self.config_file), PENDING_NAME)
 
     def _persist_pending_reply(self, pending):
         try:
             self._atomic_write_json(self._pending_reply_file(), pending)
+            return True
         except Exception:
-            pass
+            return False
 
     def _remove_pending_reply_file(self):
         try:
@@ -631,7 +626,19 @@ class ConfigMixin:
             self._remove_pending_reply_file()
             self.flash_hint("已写入酒馆并提交生成")
             return
-        if status in ('rejected', 'unknown'):
+        if status == 'unknown':
+            # 酒馆端结果不确定（含事务日志落盘失败）：保留原 requestId 与草稿，
+            # 重启后只提示核对，绝不自动重发或产生新请求。
+            self._cancel_pending_reply_job()
+            p['status'] = 'unknown'
+            self._persist_pending_reply(p)
+            reason = data.get('reason', '')
+            if reason == 'persist_failed':
+                self.flash_hint("酒馆端未能保存事务记录，结果未知；草稿已保留，请先核对酒馆记录后再处理")
+            else:
+                self.flash_hint("酒馆端结果未确认，草稿已保留；请先核对酒馆记录，再次发送会复用同一次请求")
+            return
+        if status == 'rejected':
             self._cancel_pending_reply_job()
             reason = data.get('reason', '')
             messages = {
@@ -639,6 +646,7 @@ class ConfigMixin:
                 'chat_changed': "酒馆当前聊天已变化，草稿已保留，请确认后重试",
                 'write_failed': "写入酒馆失败，草稿已保留，可重试",
                 'target_mismatch': "酒馆标签页已变化，草稿已保留，请确认后重试",
+                'persist_failed': "酒馆端未能保存事务记录，已拒绝发送；草稿已保留，请检查存储后重试",
             }
             self._pending_reply = None
             self._remove_pending_reply_file()

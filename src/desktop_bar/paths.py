@@ -3,13 +3,15 @@
 
 目录约定：
     <repo>/src/desktop_bar/   代码
-    <repo>/data/              运行时数据（配置 / 密钥 / 阅读位置 / pid / 日志）
+    <repo>/data/              运行时数据（配置 / 密钥 / 自动保存事务 / 阅读位置 / pid / 日志）
     <repo>/start_desktop.bat  双击入口
 
 数据目录可用环境变量 ST_THIEF_DATA_DIR 覆盖，测试据此隔离真实数据。
-旧版本把运行时文件写在仓库根目录，首次启动时自动搬进 data/。
+配置、密钥、待确认事务、位置、pid、热键日志必须来自同一个权威根目录。
+旧版本把运行时文件写在仓库根目录，首次启动时自动复制进 data/（保留原件）。
 """
 
+import json
 import os
 import shutil
 import sys
@@ -24,10 +26,23 @@ _fallback_active = False
 
 CONFIG_NAME = "thief_bar_config.json"
 TOKEN_NAME = "thief_bar_bridge.token"
+PENDING_NAME = "thief_bar_pending_reply.json"
 POSITION_NAME = "thief_bar_position.json"
 WINDOW_POSITION_NAME = "thief_bar_window_position.json"
 PID_NAME = "thief_bar.pid"
 HOTKEY_LOG_NAME = "bar_hotkey_helper.log"
+
+# 与配置同一权威根目录的运行时文件。主备目录切换/迁移时必须整体搬运，
+# 不能只搬配置而把密钥、待确认事务、位置、PID、日志留在另一边。
+RUNTIME_NAMES = (
+    TOKEN_NAME,
+    PENDING_NAME,
+    POSITION_NAME,
+    WINDOW_POSITION_NAME,
+    PID_NAME,
+    HOTKEY_LOG_NAME,
+    HOTKEY_LOG_NAME + ".old",
+)
 
 # 旧版本平铺在仓库根目录的运行时文件；只搬这些，不碰源码与示例配置。
 LEGACY_NAMES = (
@@ -53,14 +68,93 @@ def dir_writable(path: Path) -> bool:
         return False
 
 
+def home_dir() -> Path:
+    """用户主目录；尊重 HOME 环境变量（测试据此隔离）。"""
+    return Path(os.environ.get("HOME") or os.path.expanduser("~"))
+
+
+def fallback_config_path() -> Path:
+    return home_dir() / FALLBACK_CONFIG_NAME
+
+
+def config_freshness(fp):
+    """返回 (savedAt, mtime_ns)；文件不存在或不是有效配置时返回 None。"""
+    try:
+        path = Path(fp)
+        if not path.is_file():
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        stamp = data.get("savedAt")
+        if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
+            stamp = 0.0
+        return (float(stamp), path.stat().st_mtime_ns)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def is_fallback_newer(primary_dir) -> bool:
+    """主目录可写时，若 HOME 备用配置存在且更新/主配置缺失，则备用根优先。"""
+    primary = Path(primary_dir)
+    home = home_dir()
+    if primary == home:
+        return False
+    fallback_f = config_freshness(fallback_config_path())
+    if fallback_f is None:
+        return False
+    primary_f = config_freshness(primary / CONFIG_NAME)
+    return primary_f is None or fallback_f > primary_f
+
+
+def migrate_runtime_files(source_dir, target_dir, names=RUNTIME_NAMES):
+    """把 source_dir 缺失的运行时文件复制到 target_dir。
+
+    保留原文件（可恢复），绝不覆盖目标已有文件，也不静默删除来源。
+    """
+    copied = []
+    try:
+        source = Path(source_dir)
+        target = Path(target_dir)
+    except TypeError:
+        return copied
+    if source == target or not source.is_dir():
+        return copied
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return copied
+    for name in names:
+        src = source / name
+        dst = target / name
+        if not src.is_file() or dst.exists():
+            continue
+        try:
+            shutil.copy2(str(src), str(dst))
+            copied.append(name)
+        except OSError as err:
+            print(f"[Data] 迁移 {name} 失败（保留原文件）: {err}", file=sys.stderr, flush=True)
+    return copied
+
+
 def resolve_data_dir(preferred=None) -> Path:
-    """统一解析启动/保存共用的数据目录；主目录不可写时落到 HOME。"""
+    """统一解析启动/保存共用的数据目录。
+
+    1. 主目录可写且没有更新的 HOME 备用配置 → 主目录；
+    2. 主目录不可写 → HOME；
+    3. 主目录可写但 HOME 备用配置更新（此前回退期间保存过）→ HOME。
+    选择哪个根目录，配置/密钥/事务/位置/pid/热键日志全部跟随该根。
+    """
     global DATA_DIR, _fallback_active
     primary = Path(preferred or DATA_DIR)
+    home = home_dir()
     if dir_writable(primary):
+        if is_fallback_newer(primary):
+            _fallback_active = True
+            return home
         _fallback_active = False
         return primary
-    home = Path(os.environ.get("HOME") or os.path.expanduser("~"))
     if home != primary and dir_writable(home):
         _fallback_active = True
         print(f"[Data] 数据目录不可写，回退到 {home}", file=sys.stderr, flush=True)
@@ -71,41 +165,60 @@ def resolve_data_dir(preferred=None) -> Path:
 
 
 def ensure_data_dir():
-    """创建数据目录，并把旧版根目录文件一次性迁入。绝不覆盖已存在的新文件。"""
-    global DATA_DIR
-    DATA_DIR = resolve_data_dir(DATA_DIR)
+    """创建数据目录，并迁移旧版根目录/另一运行根的缺失文件。绝不覆盖已有文件。"""
+    global DATA_DIR, _fallback_active
+    primary = Path(DATA_DIR)
+    home = home_dir()
+    chosen = resolve_data_dir(primary)
+    DATA_DIR = chosen
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     migrate_legacy_data()
+    # 整体迁移另一运行根的缺失运行时文件（保留原件）。
+    other = home if chosen != home else primary
+    if other != chosen:
+        # 主目录不可写且 HOME 还没有备用配置：把主配置复制到备用根，保证设置不丢。
+        if chosen == home:
+            fallback_cfg = home / FALLBACK_CONFIG_NAME
+            primary_cfg = primary / CONFIG_NAME
+            if not fallback_cfg.exists() and primary_cfg.is_file():
+                try:
+                    shutil.copy2(str(primary_cfg), str(fallback_cfg))
+                except OSError as err:
+                    print(f"[Data] 复制主配置到备用位置失败: {err}", file=sys.stderr, flush=True)
+        migrate_runtime_files(other, chosen)
     return DATA_DIR
 
 
 def migrate_legacy_data():
-    """返回实际迁移的文件名列表；失败时保持旧文件原样，不阻断启动。"""
-    moved = []
+    """返回实际迁移的文件名列表；复制而非移动，旧文件原样保留可恢复。"""
+    migrated = []
     if DATA_DIR == PROJECT_ROOT:
-        return moved
+        return migrated
     for name in LEGACY_NAMES:
         source = PROJECT_ROOT / name
         target = DATA_DIR / name
         if not source.is_file() or target.exists():
             continue
         try:
-            shutil.move(str(source), str(target))
-            moved.append(name)
+            shutil.copy2(str(source), str(target))
+            migrated.append(name)
         except OSError as err:
             print(f"[Data] 迁移 {name} 失败（继续使用旧位置）: {err}", file=sys.stderr, flush=True)
-    return moved
+    return migrated
 
 
 def config_path() -> Path:
     if _fallback_active:
-        home = os.environ.get("HOME") or os.path.expanduser("~")
-        return Path(home.rstrip("\\/") + "/" + FALLBACK_CONFIG_NAME)
+        return fallback_config_path()
     return DATA_DIR / CONFIG_NAME
 
 
 def token_path() -> Path:
     return DATA_DIR / TOKEN_NAME
+
+
+def pending_reply_path() -> Path:
+    return DATA_DIR / PENDING_NAME
 
 
 def position_path() -> Path:

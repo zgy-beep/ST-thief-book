@@ -35,6 +35,7 @@ def make_bar():
     bar._can_retry_generation = False
     bar._choices_window = None
     bar.reply_choices = ()
+    bar._bound_client_protocol = 2  # 本组用例覆盖新协议阅读/生成控制；旧协议只读由专项回归覆盖
     return bar
 
 
@@ -416,6 +417,7 @@ def main():
     bar.flash_hint = actions.append
     bar._bound_client_id = 'client-test'
     bar._bound_chat_id = 'chat-test'
+    bar._persist_pending_reply = lambda pending: True  # 本用例只验证清稿时机，不落盘
     bar.server = SimpleNamespace(broadcast=lambda event: False)
     assert bar._submit_reply() == 'break'
     assert draft and '草稿已保留' in actions[-1]
