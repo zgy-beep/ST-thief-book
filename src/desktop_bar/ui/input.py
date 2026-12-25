@@ -22,6 +22,7 @@ from html import unescape
 from tkinter import font as tkfont
 from tkinter import simpledialog
 from urllib.parse import urlparse
+from ..ws_server import BRIDGE_PROTOCOL_VERSION
 from ..themes import BOSS_PLACEHOLDERS
 
 
@@ -248,11 +249,11 @@ class InputMixin:
             return
         if not text:
             return "break"
-        # 生产环境 __init__ 会显式置 0/2；测试桩未提供该属性时按新协议处理
-        proto = getattr(self, '_bound_client_protocol', 2)
-        if proto < 2:
-            # 混版保护：旧协议没有事务与幂等去重，桌面端只读同步，绝不发送写操作。
-            self.flash_hint("桌面端或酒馆脚本版本较旧，已停用回复发送；草稿已保留，请同时升级双端后重试")
+        # 生产环境 __init__ 会显式置 0；测试桩未提供该属性时按未绑定处理（只读）。
+        proto = getattr(self, '_bound_client_protocol', 0)
+        if proto != BRIDGE_PROTOCOL_VERSION:
+            # 混版保护：协议不一致时没有可靠的事务/幂等语义，桌面端只读同步，绝不发送写操作。
+            self.flash_hint("桌面端或酒馆脚本协议版本不一致，已停用回复发送；草稿已保留，请同时升级双端后重试")
             return "break"
         pending = getattr(self, '_pending_reply', None)
         if isinstance(pending, dict) and pending.get('text') != text:
@@ -263,7 +264,7 @@ class InputMixin:
         if isinstance(pending, dict) and pending.get('text') == text:
             status = pending.get('status')
             if status in ('sent', 'unknown'):
-                if proto < 2:
+                if proto != BRIDGE_PROTOCOL_VERSION:
                     # 旧版页面不支持幂等事务：不能自动重发，否则可能重复写入
                     self.flash_hint("旧版酒馆脚本不支持确认回执，草稿已保留；请升级脚本后重试")
                     return "break"
@@ -310,8 +311,8 @@ class InputMixin:
         pending = getattr(self, '_pending_reply', None)
         if not isinstance(pending, dict):
             return
-        if getattr(self, '_bound_client_protocol', 2) < 2:
-            self.flash_hint("旧版酒馆脚本不支持确认回执，无法安全重试，请升级脚本")
+        if getattr(self, '_bound_client_protocol', 0) != BRIDGE_PROTOCOL_VERSION:
+            self.flash_hint("桌面端或酒馆脚本协议版本不一致，无法安全重试；草稿已保留，请同时升级双端")
             return
         try:
             current = self.entry_reply.get().strip()

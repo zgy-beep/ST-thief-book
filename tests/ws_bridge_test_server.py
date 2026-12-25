@@ -6,6 +6,9 @@ from desktop_bar.ws_server import SimpleWebSocketServer
 if os.environ.get('ST_THIEF_LEGACY_SERVER') == '1':
     # 模拟升级前的旧桌面端：hello_ok 不带协议版本（按 0 协商）。
     SimpleWebSocketServer.PROTOCOL_VERSION = 0
+elif os.environ.get('ST_THIEF_OLD_PROTOCOL'):
+    # 模拟指定旧协议版本（例如 4.10.17 的协议 2）。
+    SimpleWebSocketServer.PROTOCOL_VERSION = int(os.environ['ST_THIEF_OLD_PROTOCOL'])
 try:
     sys.stdin.reconfigure(encoding='utf-8', errors='replace')
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')

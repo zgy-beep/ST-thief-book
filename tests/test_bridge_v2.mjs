@@ -43,7 +43,7 @@ function build(name, shared = {}) {
   const chatId = `character:${name}/${name}`;
   t.STATE.chatId = chatId;
   t.STATE.clientId = 'cid-A';
-  t.STATE.wsBridgeProtocol = 2;
+  t.STATE.wsBridgeProtocol = 3;
   t.STATE.wsBridgeActive = true;
   t.STATE.wsAuthenticated = true;
   t.STATE.replyTransactions = {};
@@ -61,7 +61,7 @@ const tick = () => new Promise(r => setTimeout(r, 10));
   assert.equal(v.logs.length, 0, 'old desktop must not trigger writes');
   assert.equal(v.receipts.length, 0, 'old desktop needs no receipts');
   // 非活动/目标不匹配同样不写
-  v.t.STATE.wsBridgeProtocol = 2;
+  v.t.STATE.wsBridgeProtocol = 3;
   await v.t.handleReplyRequest({ action: 'reply', text: '错目标', requestId: 'bad-1', target: 'cid-B', chatId: v.chatId });
   assert.equal(v.logs.length, 0);
   assert.equal(v.receipts.at(-1).reason, 'target_mismatch');

@@ -91,7 +91,7 @@ class Bar(ConfigMixin, InputMixin):
         self.hints = []
         self._bound_client_id = 'cid1'
         self._bound_chat_id = 'chatA'
-        self._bound_client_protocol = 2
+        self._bound_client_protocol = 3
         self._pending_reply = None
         self._pending_reply_job = None
         self.rendered = []
@@ -401,9 +401,9 @@ def test_select_client_binding(r):
     a = b = None
     try:
         a = ws_connect(port); b = ws_connect(port)
-        ws_send_text(a, json.dumps({'action': 'hello', 'token': 'tok', 'role': 'browser', 'clientId': 'tab-A-' + str(r), 'protocol': 2}))
+        ws_send_text(a, json.dumps({'action': 'hello', 'token': 'tok', 'role': 'browser', 'clientId': 'tab-A-' + str(r), 'protocol': 3}))
         ha = json.loads(ws_recv_text(a))
-        ws_send_text(b, json.dumps({'action': 'hello', 'token': 'tok', 'role': 'browser', 'clientId': 'tab-B-' + str(r), 'protocol': 2}))
+        ws_send_text(b, json.dumps({'action': 'hello', 'token': 'tok', 'role': 'browser', 'clientId': 'tab-B-' + str(r), 'protocol': 3}))
         hb = json.loads(ws_recv_text(b))
         assert ha['active'] is True and hb['active'] is False, (ha, hb)
         for _ in range(300):
@@ -421,9 +421,9 @@ def test_select_client_binding(r):
             if any(e.get('event') == 'active_changed' and e.get('clientId') == 'tab-B-' + str(r) for e in events): break
             time.sleep(.01)
         ev = [e for e in events if e.get('event') == 'active_changed' and e.get('clientId') == 'tab-B-' + str(r)][-1]
-        assert ev.get('active') is True and ev.get('protocol') == 2, ev
+        assert ev.get('active') is True and ev.get('protocol') == 3, ev
         bar._apply_client_event(ev)
-        assert bar._bound_client_id == 'tab-B-' + str(r) and bar._bound_client_protocol == 2, (bar._bound_client_id, bar._bound_client_protocol)
+        assert bar._bound_client_id == 'tab-B-' + str(r) and bar._bound_client_protocol == 3, (bar._bound_client_id, bar._bound_client_protocol)
         # 服务端真实路由：无 target 的广播只到 B，不到 A
         while ws_recv_text(a, timeout=0.15) is not None:
             pass  # 清掉 A 收到的 client_role(active=False) 通知

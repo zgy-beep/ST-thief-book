@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 const ROOT = process.env.ST_THIEF_REPO || resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const code = fs.readFileSync(ROOT + '/dist/st-thief-book.js', 'utf8');
 const idx = code.lastIndexOf('})();');
-const hook = 'window.test={CONFIG,STATE,initDesktopBridge,stopDesktopBridge,setBridgeHandlers,handleReplyRequest,sendReplyReceipt,refreshLatestMessage};\n';
+const hook = 'window.test={CONFIG,STATE,initDesktopBridge,stopDesktopBridge,setBridgeHandlers,handleReplyRequest,sendReplyReceipt,refreshLatestMessage,BRIDGE_PROTOCOL_VERSION};\n';
 const patched = code.slice(0, idx) + hook + code.slice(idx);
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const py = process.env.ST_THIEF_PYTHON || 'python';
@@ -89,7 +89,7 @@ async function buildConnected(opts) {
   });
   t.refreshLatestMessage(false);
   t.initDesktopBridge();
-  await until(() => t.STATE.wsAuthenticated && t.STATE.wsBridgeProtocol === 2 && t.STATE.wsBridgeActive, 'web auth');
+  await until(() => t.STATE.wsAuthenticated && t.STATE.wsBridgeProtocol === t.BRIDGE_PROTOCOL_VERSION && t.STATE.wsBridgeActive, 'web auth');
   return v;
 }
 
@@ -98,7 +98,7 @@ async function buildDirect(opts) {
   const t = v.t;
   t.STATE.chatId = `character:${opts.name}/${opts.name}`;
   t.STATE.clientId = opts.clientId || 'cid-direct';
-  t.STATE.wsBridgeProtocol = 2;
+  t.STATE.wsBridgeProtocol = t.BRIDGE_PROTOCOL_VERSION;
   t.STATE.wsBridgeActive = true;
   t.STATE.wsAuthenticated = true;
   t.STATE.replyTransactions = {};

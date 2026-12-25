@@ -79,6 +79,7 @@ class Bar(ConfigMixin, BossMixin, InputMixin):
         self.hints = []
         self._bound_client_id = 'cid1'
         self._bound_chat_id = 'chatA'
+        self._bound_client_protocol = 3
         self.rendered = []
 
     def _update_display(self):

@@ -103,14 +103,80 @@ import { syncToDesktop } from './bridge.js';
   // 事务日志持久化到 localStorage：页面刷新后仍能识别已提交的 requestId，
   // 或核对"已受理但回执中断"的 in_flight 记录，避免重复写入用户消息。
   const REPLY_TX_STORAGE_KEY = 'ST_THIEF_REPLY_TX_V1';
+  // 长期幂等标记：完整事务日志只保留最近 100 条，被淘汰的已提交事务在这里
+  // 留下紧凑标记（不含草稿原文，只保留内容指纹与身份字段），永久阻止重放写入。
+  const REPLY_TX_MARKERS_KEY = 'ST_THIEF_REPLY_TX_MARKERS_V1';
   // 本页面正在执行中的事务（requestId → 执行上下文）。它只存在于内存，
   // 用于区分"本页正在写"与"页面重启后的未知事务"：前者重复到达只等待/回执，
   // 后者绝不能凭聊天记录里搜到相似文本就自动补提交。
   const replyExecutions = new Map();
   const REPLY_TX_STATUSES = ['in_flight', 'committed', 'unknown'];
 
+  function replyTextFingerprint(text) {
+    const s = String(text);
+    let h1 = 0xdeadbeef ^ s.length;
+    let h2 = 0x41c6ce57 ^ s.length;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36) + ':' + s.length;
+  }
+
+  function normalizeReplyMarker(rec) {
+    if (!rec || typeof rec !== 'object' || rec.status !== 'committed') return null;
+    const h = typeof rec.h === 'string' && rec.h ? rec.h
+      : (typeof rec.textHash === 'string' && rec.textHash ? rec.textHash
+        : (typeof rec.text === 'string' ? replyTextFingerprint(rec.text) : ''));
+    if (!h) return null;
+    return {
+      status: 'committed',
+      chatId: typeof rec.chatId === 'string' ? rec.chatId : '',
+      text: '',
+      target: typeof rec.target === 'string' ? rec.target : '',
+      textHash: h,
+      baseline: Number.isInteger(rec.baseline) ? rec.baseline : -1,
+      updatedAt: Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0,
+      durable: true,
+      marker: true
+    };
+  }
+
+  function serializeReplyMarker(rec) {
+    const h = typeof rec.h === 'string' && rec.h ? rec.h
+      : (typeof rec.textHash === 'string' && rec.textHash ? rec.textHash : replyTextFingerprint(rec.text || ''));
+    return {
+      status: 'committed',
+      chatId: typeof rec.chatId === 'string' ? rec.chatId : '',
+      target: typeof rec.target === 'string' ? rec.target : '',
+      h,
+      updatedAt: Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0
+    };
+  }
+
+  function readStoredReplyMarkers() {
+    const markers = {};
+    try {
+      if (typeof localStorage === 'undefined') return markers;
+      const raw = localStorage.getItem(REPLY_TX_MARKERS_KEY);
+      const parsed = raw ? JSON.parse(raw) : null;
+      if (!parsed || typeof parsed !== 'object') return markers;
+      Object.keys(parsed).forEach(k => {
+        const rec = normalizeReplyMarker(parsed[k]);
+        if (rec) markers[k] = rec;
+      });
+    } catch (e) {}
+    return markers;
+  }
+
   function normalizeReplyTransaction(rec) {
     if (!rec || typeof rec !== 'object') return null;
+    if (rec.marker === true || (typeof rec.textHash === 'string' && rec.textHash)) {
+      return normalizeReplyMarker(rec);
+    }
     if (!REPLY_TX_STATUSES.includes(rec.status)) return null;
     return {
       status: rec.status,
@@ -139,7 +205,7 @@ import { syncToDesktop } from './bridge.js';
   // 读取事务日志的完整并集：兼容旧版单键索引（ST_THIEF_REPLY_TX_V1），
   // 也兼容每事务独立键（ST_THIEF_REPLY_TX_V1:<requestId>）。多标签页并发写入时
   // 各自只改自己的键，不会把另一页刚写入的事务覆盖掉。
-  function readStoredReplyTransactions() {
+  function readStoredFullReplyTransactions() {
     const stored = {};
     try {
       if (typeof localStorage === 'undefined') return stored;
@@ -187,6 +253,16 @@ import { syncToDesktop } from './bridge.js';
     return stored;
   }
 
+  function readStoredReplyTransactions() {
+    const stored = readStoredFullReplyTransactions();
+    const markers = readStoredReplyMarkers();
+    Object.keys(markers).forEach(k => {
+      const cur = stored[k];
+      if (!cur || cur.status !== 'committed') stored[k] = markers[k];
+    });
+    return stored;
+  }
+
   function hydrateReplyTransactions() {
     const txs = STATE.replyTransactions || (STATE.replyTransactions = {});
     try {
@@ -226,10 +302,12 @@ import { syncToDesktop } from './bridge.js';
     try {
       if (typeof localStorage === 'undefined') return false;
       const txs = STATE.replyTransactions || (STATE.replyTransactions = {});
-      const stored = readStoredReplyTransactions();
+      const stored = readStoredFullReplyTransactions();
+      const markers = readStoredReplyMarkers();
       const records = {};
       Object.keys(stored).forEach(k => { records[k] = stored[k]; });
       Object.keys(txs).forEach(k => {
+        if (txs[k] && txs[k].marker === true) return;
         const rec = normalizeReplyTransaction(txs[k]);
         if (!rec) return;
         const merged = mergeReplyTransaction(records[k], rec);
@@ -249,13 +327,21 @@ import { syncToDesktop } from './bridge.js';
           .filter(k => records[k].status === 'committed')
           .sort((a, b) => (records[a].updatedAt || 0) - (records[b].updatedAt || 0));
         const overflow = keys.length - 100;
-        committedKeys.slice(0, overflow).forEach(k => { evicted.push(k); delete records[k]; });
+        committedKeys.slice(0, overflow).forEach(k => {
+          evicted.push(k);
+          const marker = serializeReplyMarker(records[k]);
+          const oldMarker = markers[k];
+          if (!oldMarker || (marker.updatedAt || 0) >= (oldMarker.updatedAt || 0)) markers[k] = marker;
+          delete records[k];
+        });
       }
       keys = Object.keys(records);
       const serialized = {};
       Object.keys(records).forEach(k => { serialized[k] = serializeReplyTransaction(records[k]); });
+      const markerSerialized = {};
+      Object.keys(markers).forEach(k => { markerSerialized[k] = serializeReplyMarker(markers[k]); });
       // 先快照将被改动的键，任何一步失败都回滚，避免留下半写的事务日志。
-      const touched = new Set([REPLY_TX_STORAGE_KEY]);
+      const touched = new Set([REPLY_TX_STORAGE_KEY, REPLY_TX_MARKERS_KEY]);
       keys.forEach(k => touched.add(replyTxRecordKey(k)));
       evicted.forEach(k => touched.add(replyTxRecordKey(k)));
       const backup = [];
@@ -271,6 +357,7 @@ import { syncToDesktop } from './bridge.js';
         evicted.forEach(k => {
           localStorage.removeItem(replyTxRecordKey(k));
         });
+        localStorage.setItem(REPLY_TX_MARKERS_KEY, JSON.stringify(markerSerialized));
         localStorage.setItem(REPLY_TX_STORAGE_KEY, JSON.stringify(serialized));
       } catch (err) {
         // best-effort 回滚：恢复旧值/删除新建键，保持调用方看到“未持久化成功”。
@@ -284,10 +371,19 @@ import { syncToDesktop } from './bridge.js';
       }
       // 写入成功后再同步内存：被淘汰记录的键与已落盘记录保持一致。
       Object.keys(txs).forEach(k => {
+        if (txs[k] && txs[k].marker === true) {
+          if (markerSerialized[k]) txs[k] = normalizeReplyMarker(markerSerialized[k]);
+          else delete txs[k];
+          return;
+        }
         const rec = normalizeReplyTransaction(txs[k]);
         if (!rec) { delete txs[k]; return; }
-        const merged = serialized[k];
+        const merged = serialized[k] || markerSerialized[k];
         if (!merged) { delete txs[k]; return; }
+        if (!serialized[k] && markerSerialized[k]) {
+          txs[k] = normalizeReplyMarker(markerSerialized[k]);
+          return;
+        }
         rec.status = merged.status;
         rec.chatId = merged.chatId;
         rec.text = merged.text;
@@ -306,7 +402,10 @@ import { syncToDesktop } from './bridge.js';
 
   function replyTxIdentityError(rec, data, text, chatId) {
     if (!rec) return '';
-    if (rec.text !== text) return 'target_mismatch';
+    if (rec.marker === true) {
+      const expected = rec.textHash || rec.h || '';
+      if (!expected || expected !== replyTextFingerprint(text)) return 'target_mismatch';
+    } else if (rec.text !== text) return 'target_mismatch';
     // v4.10.16 落盘的历史记录没有 target 字段：只对带 target 的记录做强校验；
     // 历史记录也仅用于重发 committed 回执或返回 unknown，绝不会据此再次写入。
     if (rec.target && rec.target !== (data.target || '')) return 'target_mismatch';

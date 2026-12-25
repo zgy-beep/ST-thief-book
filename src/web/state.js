@@ -101,8 +101,8 @@
     layoutMode: ['single', 'double']
   };
 
-  // 桥接协议版本：2 起 hello/hello_ok 协商事务回执与按标签页定向；旧桌面缺省按 0。
-  const BRIDGE_PROTOCOL_VERSION = 2;
+  // 桥接协议版本：3 起要求双端协议完全一致才启用写操作；旧桌面缺省按 0。
+  const BRIDGE_PROTOCOL_VERSION = 3;
 
 
 export {

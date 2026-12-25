@@ -24,7 +24,7 @@ from tkinter import simpledialog
 from urllib.parse import urlparse
 from ..paths import (
     PID_NAME, PENDING_NAME, config_path, ensure_data_dir, config_freshness,
-    migrate_runtime_files,
+    migrate_runtime_files, mark_pending_completed, pending_is_completed,
 )
 from ..themes import BOSS_STYLES, BOSS_PLACEHOLDERS, DEFAULT_BOSS_STYLE
 from ..features import FEATURES
@@ -435,8 +435,8 @@ class ConfigMixin:
                     if isinstance(pending, dict) and pending.get('target') and pending.get('target') != cid:
                         # 目标标签页变了：草稿仍留在输入框里，但不再沿用旧事务
                         self._cancel_pending_reply_job()
+                        self._remove_pending_reply_file(pending, 'cancelled')
                         self._pending_reply = None
-                        self._remove_pending_reply_file()
                         self.flash_hint("酒馆标签页已切换，草稿已保留，请确认后重新发送")
                 self._send_boss_state()
             elif event == 'client_disconnect' and info.get('was_active') and cid == self._bound_client_id:
@@ -521,6 +521,14 @@ class ConfigMixin:
             if os.path.isfile(fp):
                 with open(fp, 'r', encoding='utf-8') as f:
                     loaded = json.load(f)
+                loaded_rid = loaded.get('requestId') if isinstance(loaded, dict) else None
+                if isinstance(loaded_rid, str) and loaded_rid and pending_is_completed(os.path.dirname(fp), loaded_rid):
+                    # 已确认/关闭的历史事务：旧备份根残留的 pending 文件不得复活。
+                    try:
+                        os.remove(fp)
+                    except OSError:
+                        pass
+                    loaded = None
                 if (isinstance(loaded, dict) and isinstance(loaded.get('requestId'), str) and loaded['requestId']
                         and isinstance(loaded.get('text'), str) and loaded['text'].strip()
                         and loaded.get('status') in ('sent', 'accepted', 'unknown')):
@@ -560,9 +568,30 @@ class ConfigMixin:
         except Exception:
             return False
 
-    def _remove_pending_reply_file(self):
+    def _remove_pending_reply_file(self, pending=None, outcome='done'):
+        fp = self._pending_reply_file()
+        p = pending if isinstance(pending, dict) else getattr(self, '_pending_reply', None)
+        # 先写完成标记再删除 pending：即使重启/迁移再次扫描到备份根的旧文件，
+        # 也不会把已经确认或关闭的草稿重新恢复出来。
+        marked = True
+        if isinstance(p, dict) and p.get('requestId'):
+            try:
+                marked = bool(mark_pending_completed(os.path.dirname(fp), p, outcome))
+            except Exception:
+                marked = False
+        if not marked and os.path.isfile(fp):
+            # 完成标记落盘失败时，不让 pending 保持"未确认"状态：
+            # 改写成终态文件（保留现场），重启时不会再恢复/阻塞新消息。
+            try:
+                terminal = dict(p) if isinstance(p, dict) else {}
+                terminal['status'] = 'terminal'
+                terminal['outcome'] = str(outcome or 'done')
+                self._atomic_write_json(fp, terminal)
+                return
+            except Exception:
+                pass
         try:
-            os.remove(self._pending_reply_file())
+            os.remove(fp)
         except OSError:
             pass
 
@@ -623,7 +652,7 @@ class ConfigMixin:
                     pass
                 self._boss_reply_user = False
             self._pending_reply = None
-            self._remove_pending_reply_file()
+            self._remove_pending_reply_file(p, 'committed')
             self.flash_hint("已写入酒馆并提交生成")
             return
         if status == 'unknown':
@@ -649,7 +678,7 @@ class ConfigMixin:
                 'persist_failed': "酒馆端未能保存事务记录，已拒绝发送；草稿已保留，请检查存储后重试",
             }
             self._pending_reply = None
-            self._remove_pending_reply_file()
+            self._remove_pending_reply_file(p, 'rejected')
             self.flash_hint(messages.get(reason, "酒馆未接收，草稿已保留，可重试"))
 
     def _on_ws_message(self, text, info=None):

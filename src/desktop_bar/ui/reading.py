@@ -22,6 +22,7 @@ from html import unescape
 from tkinter import font as tkfont
 from tkinter import simpledialog
 from urllib.parse import urlparse
+from ..ws_server import BRIDGE_PROTOCOL_VERSION
 
 
 
@@ -282,15 +283,15 @@ class ReadingMixin:
     def action_swipe(self):
         if self.is_generating:
             return
-        if getattr(self, '_bound_client_protocol', 0) < 2:
-            self.flash_hint("酒馆脚本协议较旧，已停用生成/重试；请同时升级桌面端与酒馆脚本")
+        if getattr(self, '_bound_client_protocol', 0) != BRIDGE_PROTOCOL_VERSION:
+            self.flash_hint("桌面端与酒馆脚本协议版本不一致，已停用生成/重试；请同时升级双端")
             return
         action = 'retry_generation' if self._can_retry_generation else 'swipe'
         if not self.server.broadcast({'action': action}):
             self.flash_hint("酒馆桥接未连接")
 
     def action_stop(self):
-        if getattr(self, '_bound_client_protocol', 0) < 2:
-            self.flash_hint("酒馆脚本协议较旧，已停用生成控制；请同时升级双端")
+        if getattr(self, '_bound_client_protocol', 0) != BRIDGE_PROTOCOL_VERSION:
+            self.flash_hint("桌面端与酒馆脚本协议版本不一致，已停用生成控制；请同时升级双端")
             return
         self.server.broadcast({'action': 'stop'})

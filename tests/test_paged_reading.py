@@ -35,7 +35,7 @@ def make_bar():
     bar._can_retry_generation = False
     bar._choices_window = None
     bar.reply_choices = ()
-    bar._bound_client_protocol = 2  # 本组用例覆盖新协议阅读/生成控制；旧协议只读由专项回归覆盖
+    bar._bound_client_protocol = 3  # 本组用例覆盖新协议阅读/生成控制；旧协议只读由专项回归覆盖
     return bar
 
 

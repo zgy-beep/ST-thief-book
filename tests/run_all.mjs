@@ -45,6 +45,8 @@ const steps = [
   ['桥接协议 v2（刷新/旧桌面兼容）', `"${node}" tests/test_bridge_v2.mjs`, {}],
   ['v4.10.17 桥接事务/持久化/混版回归', `"${node}" tests/test_v41017_bridge.mjs`, { ST_THIEF_PYTHON: python }],
   ['v4.10.17 桌面端 pending/配置来源/绑定回归', `${python} tests/test_v41017_desktop.py`, pyEnv],
+  ['v4.10.18 桥接长期幂等/协议矩阵回归', `"${node}" tests/test_v41018_bridge.mjs`, { ST_THIEF_PYTHON: python }],
+  ['v4.10.18 迁移台账/双向混版回归', `${python} tests/test_v41018_regressions.py`, pyEnv],
   ['桌面配置/密钥单测', `${python} tests/test_desktop_config.py`, pyEnv],
   ['评审缺陷回归（伪装/回执/目录回退）', `${python} tests/test_review_regressions.py`, pyEnv],
   ['协议兼容/重启恢复/配置来源回归', `${python} tests/test_protocol_compat.py`, pyEnv],

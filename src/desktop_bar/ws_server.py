@@ -28,15 +28,18 @@ MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 WS_MAX_PAYLOAD = 1024 * 1024
 WS_HANDSHAKE_LIMIT = 8192
 PID_FILENAME = 'thief_bar.pid'
+# 新旧混用门槛：4.10.18 起桌面端与网页脚本必须同为协议 3。
+# 旧协议（<=2）仅允许只读同步，桌面端和网页端都会拒绝发送/生成等写操作。
+BRIDGE_PROTOCOL_VERSION = 3
 
 
 # ------------------------------------------------------------------------------------
 # 零依赖轻量 RFC 6455 WebSocket 服务端实现
 # ------------------------------------------------------------------------------------
 class SimpleWebSocketServer:
-    # 桥接协议版本（v4.10.16 起）。旧脚本/旧桌面不带该字段，按 0 处理：
-    # 仍可只读同步，但不具备事务回执与严格幂等能力，桌面端不得对其做自动重试。
-    PROTOCOL_VERSION = 2
+    # 桥接协议版本（v4.10.18 起为 3）。旧脚本/旧桌面不带该字段按 0 处理；
+    # 只有双方版本完全一致才启用发送/生成等写操作。
+    PROTOCOL_VERSION = BRIDGE_PROTOCOL_VERSION
 
     def __init__(self, host, port, on_message_callback, token='', allowed_origins=None,
                  on_auth_callback=None, on_client_event=None):

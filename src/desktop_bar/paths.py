@@ -11,17 +11,20 @@
 旧版本把运行时文件写在仓库根目录，首次启动时自动复制进 data/（保留原件）。
 """
 
+import hashlib
 import json
 import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 # src/desktop_bar/paths.py -> parents[2] == 仓库根
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.environ.get("ST_THIEF_DATA_DIR") or (PROJECT_ROOT / "data"))
 FALLBACK_CONFIG_NAME = ".st_thief_bar_config.json"
+MIGRATION_LEDGER_NAME = ".thief_bar_migration.json"
 _fallback_active = False
 
 CONFIG_NAME = "thief_bar_config.json"
@@ -108,10 +111,111 @@ def is_fallback_newer(primary_dir) -> bool:
     return primary_f is None or fallback_f > primary_f
 
 
+def _file_fingerprint(path):
+    """运行时小文件的稳定内容指纹（大小 + SHA-256），避免仅凭 mtime 误判。"""
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            digest.update(chunk)
+    return f"{size}:{digest.hexdigest()}"
+
+
+def load_migration_ledger(directory):
+    """读取目标根的迁移记录与待确认事务完成标记。损坏时按空记录处理。"""
+    empty = {"version": 1, "files": {}, "completed_pending": {}}
+    try:
+        fp = Path(directory) / MIGRATION_LEDGER_NAME
+        if not fp.is_file():
+            return empty
+        with open(fp, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return empty
+        files = data.get("files")
+        done = data.get("completed_pending")
+        return {
+            "version": 1,
+            "files": files if isinstance(files, dict) else {},
+            "completed_pending": done if isinstance(done, dict) else {},
+        }
+    except (OSError, ValueError, TypeError):
+        return empty
+
+
+def save_migration_ledger(directory, ledger):
+    """原子写入迁移记录；失败不影响主流程，但本次不会被当成已持久化。"""
+    tmp = None
+    try:
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        fp = directory / MIGRATION_LEDGER_NAME
+        fd, tmp = tempfile.mkstemp(prefix=".tb_ledger_", dir=str(directory))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(ledger, f, ensure_ascii=False, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, fp)
+        tmp = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _pending_request_id(fp):
+    try:
+        with open(fp, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        rid = data.get("requestId") if isinstance(data, dict) else None
+        return rid if isinstance(rid, str) and rid else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def mark_pending_completed(directory, pending, outcome="committed"):
+    """持久化待确认事务的完成/关闭标记；迁移时据此阻止旧草稿复活。"""
+    try:
+        rid = pending.get("requestId") if isinstance(pending, dict) else None
+        if not isinstance(rid, str) or not rid:
+            return False
+        ledger = load_migration_ledger(directory)
+        ledger["completed_pending"][rid] = {
+            "status": str(outcome or "completed"),
+            "at": time.time(),
+        }
+        return save_migration_ledger(directory, ledger)
+    except Exception:
+        return False
+
+
+def pending_is_completed(directory, request_id):
+    if not isinstance(request_id, str) or not request_id:
+        return False
+    ledger = load_migration_ledger(directory)
+    return request_id in ledger["completed_pending"]
+
+
 def migrate_runtime_files(source_dir, target_dir, names=RUNTIME_NAMES):
     """把 source_dir 缺失的运行时文件复制到 target_dir。
 
     保留原文件（可恢复），绝不覆盖目标已有文件，也不静默删除来源。
+    迁移记录按 source 根记录已处理文件的内容指纹：同一份来源文件被目标
+    确认/删除后，后续重启不会把它重新复制回来；若来源文件本身更新出新
+    内容，仍会按正常迁移规则处理。已确认/关闭的 requestId 单独成墓碑，
+    即使备份根保留旧草稿也不会复活。
     """
     copied = []
     try:
@@ -125,16 +229,72 @@ def migrate_runtime_files(source_dir, target_dir, names=RUNTIME_NAMES):
         target.mkdir(parents=True, exist_ok=True)
     except OSError:
         return copied
+    ledger = load_migration_ledger(target)
+    source_ledger = load_migration_ledger(source)
+    changed = False
+    # 合并两边的完成标记：任一根确认过的 requestId 都不能被旧草稿唤醒。
+    done = ledger["completed_pending"]
+    for rid, meta in source_ledger.get("completed_pending", {}).items():
+        if rid not in done:
+            done[rid] = meta
+            changed = True
+    # 目标根现有 pending 若已完成，清理目标残留，避免 _restore_pending_reply 恢复。
+    target_pending = target / PENDING_NAME
+    if target_pending.is_file():
+        trid = _pending_request_id(target_pending)
+        if trid and trid in done:
+            try:
+                os.remove(target_pending)
+                changed = True
+            except OSError:
+                pass
+    try:
+        source_key = str(source.resolve())
+    except OSError:
+        source_key = str(source)
+    records = ledger["files"].get(source_key)
+    if not isinstance(records, dict):
+        records = {}
+        ledger["files"][source_key] = records
+        changed = True
     for name in names:
         src = source / name
         dst = target / name
-        if not src.is_file() or dst.exists():
+        if not src.is_file():
+            continue
+        if name == PENDING_NAME:
+            rid = _pending_request_id(src)
+            if rid and rid in done:
+                # 已完成的旧草稿：记录该来源指纹，不复制也不删除来源。
+                try:
+                    fp = _file_fingerprint(src)
+                    if records.get(name) != fp:
+                        records[name] = fp
+                        changed = True
+                except OSError:
+                    pass
+                continue
+        try:
+            fp = _file_fingerprint(src)
+        except OSError:
+            continue
+        if records.get(name) == fp:
+            # 这一份来源内容早已迁移/处理过；目标缺失说明它已被确认删除，不能复活。
+            continue
+        if dst.exists():
+            # 目标已有文件：不覆盖，但记下来源指纹，目标日后删除时旧内容不会回灌。
+            records[name] = fp
+            changed = True
             continue
         try:
             shutil.copy2(str(src), str(dst))
             copied.append(name)
+            records[name] = fp
+            changed = True
         except OSError as err:
             print(f"[Data] 迁移 {name} 失败（保留原文件）: {err}", file=sys.stderr, flush=True)
+    if changed:
+        save_migration_ledger(target, ledger)
     return copied
 
 

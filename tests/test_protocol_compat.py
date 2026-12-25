@@ -77,7 +77,7 @@ class Bar(InputMixin, ConfigMixin):
         self.theme = {}
         self._bound_client_id = 'cid1'
         self._bound_chat_id = 'character:chat-A/chat-A'
-        self._bound_client_protocol = 2
+        self._bound_client_protocol = 3
         self._pending_reply = None
         self._pending_reply_job = None
         self._pending_floor_step = None
@@ -127,7 +127,7 @@ with tempfile.TemporaryDirectory() as td:
     assert b2.server.frames == []
     # 已落盘的待确认事务遇到旧页面：保留草稿与事务，不重发
     b3 = Bar(td)
-    b3._bound_client_protocol = 2
+    b3._bound_client_protocol = 3
     b3.entry_reply.v = '待确认'
     b3._submit_reply()
     rid = b3._pending_reply['requestId']
@@ -267,16 +267,16 @@ try:
     old = ws_connect()
     ws_send_text(old, json.dumps({'action': 'hello', 'token': 'tok'}))
     hello = json.loads(ws_recv_text(old))
-    assert hello['action'] == 'hello_ok' and hello['protocol'] == 2 and hello['clientProtocol'] == 0
+    assert hello['action'] == 'hello_ok' and hello['protocol'] == 3 and hello['clientProtocol'] == 0
     assert hello['active'] is True
     new = ws_connect()
     ws_send_text(new, json.dumps({'action': 'hello', 'token': 'tok', 'role': 'browser',
-                                  'clientId': 'new-1', 'protocol': 2}))
+                                  'clientId': 'new-1', 'protocol': 3}))
     hello2 = json.loads(ws_recv_text(new))
-    assert hello2['protocol'] == 2 and hello2['clientProtocol'] == 2 and hello2['active'] is False
+    assert hello2['protocol'] == 3 and hello2['clientProtocol'] == 3 and hello2['active'] is False
     time.sleep(.1)
     ca = [e for e in evts if e.get('event') == 'client_auth']
-    assert ca and ca[0]['protocol'] == 0 and any(e['protocol'] == 2 for e in ca)
+    assert ca and ca[0]['protocol'] == 0 and any(e['protocol'] == 3 for e in ca)
     print('ok server negotiates protocol: legacy client handled as protocol 0')
 finally:
     try:
